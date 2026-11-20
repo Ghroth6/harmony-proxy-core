@@ -48,6 +48,8 @@ The operation returns bounded original bytes and response metadata after a succe
 
 `cb_subscription_fetch_with_consent_v1` receives an optional permit for the exact HTTPS and proposed HTTP URLs from the prior challenge. The permit authorizes one matching hop per invocation. The core checks the actual redirect before dialing and reports a new challenge if either URL changes. Only the application can bind a remembered grant to the saved source and offer a new invocation.
 
+The [age input ABI](include/cb_age.h) opens armor using an explicit identity for each call. The application keeps the encrypted original and passes effective YAML through its usual prepare and run transactions. The key helper generates X25519 and ML-KEM-768/X25519 pairs or validates and derives recipients. Neither mobile operation installs a process-wide key.
+
 ## Run traffic
 
 The VPN bridge exports `cb_run_traffic_v1` for the currently owned generation. The result contains an optional sample of upload and download bytes from the upstream Mihomo tracker, including its DIRECT path, since the generation activated. The sample reports elapsed monotonic milliseconds from activation. Startup uses a read-only baseline and same-generation reload retains it. Unavailable runs, transitions and counter regressions provide an explicit code and omit the sample. The display computes bytes per second from two valid samples of the same run.
