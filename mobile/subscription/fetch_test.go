@@ -131,3 +131,47 @@ func TestProxyConnectFailureDoesNotRetryDirect(t *testing.T) {
 		t.Fatalf("internal failure was lost or caused direct traffic: %+v; origin=%d, connect=%d", result, originRequests.Load(), connects.Load())
 	}
 }
+
+func TestDowngradeConsentRequiresTheExactSecureAndPlaintextURLs(t *testing.T) {
+	inner.New(nil)
+	var clearRequests atomic.Int32
+	clear := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clearRequests.Add(1)
+		w.Header().Set("subscription-userinfo", "upload=0; download=15; total=20")
+		_, _ = fmt.Fprint(w, "checked response")
+	}))
+	defer clear.Close()
+	var moved atomic.Bool
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := clear.URL + "/same?size=1"
+		if moved.Load() {
+			target = clear.URL + "/same?size=2"
+		}
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+	}))
+	defer secure.Close()
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: secure.Certificate().Raw})
+	if err := ca.AddCertificate(string(cert)); err != nil {
+		t.Fatal(err)
+	}
+	defer ca.ResetCertificate()
+
+	first := subscription.Fetch(context.Background(), secure.URL+"/first", 128)
+	if first.Code != "HTTP_HTTPS_DOWNGRADE" || first.RedirectFrom != secure.URL+"/first" ||
+		first.RedirectURL != clear.URL+"/same?size=1" || clearRequests.Load() != 0 {
+		t.Fatalf("challenge sent plaintext or lost transition: %+v requests %d", first, clearRequests.Load())
+	}
+	permit := &subscription.DowngradeConsent{From: first.RedirectFrom, Target: first.RedirectURL}
+	if other := subscription.FetchWithConsent(context.Background(), secure.URL+"/other", 128, permit); other.Code != "HTTP_HTTPS_DOWNGRADE" || clearRequests.Load() != 0 {
+		t.Fatalf("different secure endpoint reused consent: %+v", other)
+	}
+	moved.Store(true)
+	if changed := subscription.FetchWithConsent(context.Background(), secure.URL+"/first", 128, permit); changed.Code != "HTTP_HTTPS_DOWNGRADE" || clearRequests.Load() != 0 {
+		t.Fatalf("different cleartext target reused consent: %+v", changed)
+	}
+	moved.Store(false)
+	exact := subscription.FetchWithConsent(context.Background(), secure.URL+"/first", 128, permit)
+	if exact.Code != "" || string(exact.Body) != "checked response" || exact.UserInfo != "upload=0; download=15; total=20" || clearRequests.Load() != 1 {
+		t.Fatalf("matching explicit consent failed: %+v requests %d", exact, clearRequests.Load())
+	}
+}

@@ -24,13 +24,19 @@ type subscriptionRequests struct {
 // Fetch borrows the current run's route for one HTTP transfer. The caller
 // handles direct transfers outside the VPN process while the run is stopped.
 func (e *Engine) Fetch(ctx context.Context, generation, requestID uint64, url string, maxBytes int64) subscription.Result {
+	return e.FetchWithConsent(ctx, generation, requestID, url, maxBytes, nil)
+}
+
+// FetchWithConsent adds an exact redirect-hop permission to the same run lease.
+func (e *Engine) FetchWithConsent(ctx context.Context, generation, requestID uint64, url string, maxBytes int64,
+	consent *subscription.DowngradeConsent) subscription.Result {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if code := e.admitFetch(generation, requestID, cancel); code != "" {
 		return subscription.Result{Code: code, Route: "none"}
 	}
 	defer e.requests.work.Done()
-	result := subscription.Fetch(ctx, url, maxBytes)
+	result := subscription.FetchWithConsent(ctx, url, maxBytes, consent)
 	e.requests.mu.Lock()
 	delete(e.requests.active, requestID)
 	// Cancellation and response publication compete under the same lock.
