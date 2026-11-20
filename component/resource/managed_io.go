@@ -42,12 +42,13 @@ type managedInput struct {
 }
 
 type managedMetadata struct {
-	ETag      string `json:"etag,omitempty"`
-	Endpoint  string `json:"endpoint,omitempty"`
-	Digest    string `json:"digest"`
-	Confirmed string `json:"confirmed,omitempty"`
-	CheckedAt int64  `json:"checkedAt"`
-	UpdatedAt int64  `json:"updatedAt"`
+	ETag           string `json:"etag,omitempty"`
+	Endpoint       string `json:"endpoint,omitempty"`
+	Digest         string `json:"digest"`
+	Confirmed      string `json:"confirmed,omitempty"`
+	CheckedAt      int64  `json:"checkedAt"`
+	UpdatedAt      int64  `json:"updatedAt"`
+	PolicyRevision uint64 `json:"policyRevision,omitempty"`
 }
 
 func (h *HTTPVehicle) readManaged(ctx context.Context, prior managedMetadata, consent string) (next managedInput) {

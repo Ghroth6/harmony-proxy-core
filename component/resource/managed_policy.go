@@ -13,20 +13,29 @@ import (
 )
 
 type managedPolicy struct {
-	Version int    `json:"version"`
-	Paused  bool   `json:"paused"`
-	ID      string `json:"challenge,omitempty"`
-	Host    string `json:"redirectHost,omitempty"`
+	Version  int    `json:"version"`
+	Revision uint64 `json:"revision"`
+	Paused   bool   `json:"paused"`
+	ID       string `json:"challenge,omitempty"`
+	Host     string `json:"redirectHost,omitempty"`
 }
 
 func (m *managedResource) persistPolicy(paused bool, redirect redirectChallenge) error {
 	if m.policyPath == "" {
 		return nil
 	}
-	policy := managedPolicy{Version: 1, Paused: paused, ID: redirect.id, Host: redirect.host}
-	return writeManagedAtomic(context.Background(), m.policyPath, func(file *os.File) error {
+	policy := managedPolicy{Version: 1, Revision: m.policyRevision + 1, Paused: paused, ID: redirect.id, Host: redirect.host}
+	if policy.Revision == 0 {
+		return errors.New("managed provider policy exhausted")
+	}
+	err := writeManagedAtomic(context.Background(), m.policyPath, func(file *os.File) error {
 		return json.NewEncoder(file).Encode(policy)
 	})
+	if err == nil {
+		m.policyBroken = false
+		m.policyRevision = policy.Revision
+	}
+	return err
 }
 
 func (f *Fetcher[V]) restoreManagedPolicy() {
@@ -35,16 +44,22 @@ func (f *Fetcher[V]) restoreManagedPolicy() {
 		return
 	}
 	policy, err := readManagedPolicy(m.policyPath)
+	f.loadBufMutex.Lock()
+	defer f.loadBufMutex.Unlock()
+	m.policyRevision = m.metadata.PolicyRevision
 	if errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	f.loadBufMutex.Lock()
-	defer f.loadBufMutex.Unlock()
 	if err != nil {
 		m.paused, m.state, m.code = true, "paused", "RESOURCE_POLICY_READ_FAILED"
 		m.due = time.Time{}
+		m.policyBroken = true
 		return
 	}
+	if policy.Revision <= m.metadata.PolicyRevision {
+		return
+	}
+	m.policyRevision = policy.Revision
 	m.paused = policy.Paused
 	if policy.ID != "" {
 		m.redirect = redirectChallenge{id: policy.ID, host: policy.Host}
@@ -68,7 +83,7 @@ func readManagedPolicy(path string) (managedPolicy, error) {
 	if err != nil {
 		return policy, err
 	}
-	if len(input) > maximum || json.Unmarshal(input, &policy) != nil || policy.Version != 1 ||
+	if len(input) > maximum || json.Unmarshal(input, &policy) != nil || policy.Version != 1 || policy.Revision == 0 ||
 		(policy.ID == "") != (policy.Host == "") || (policy.ID != "" && !validManagedRedirect(policy)) {
 		return managedPolicy{}, errors.New("invalid managed provider policy")
 	}

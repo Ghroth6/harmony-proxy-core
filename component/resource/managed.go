@@ -26,18 +26,20 @@ type ManagedStatus struct {
 }
 
 type managedResource struct {
-	cachePath  string
-	fileRoot   string
-	policyPath string
-	active     *managedAttempt
-	sequence   uint64
-	wake       chan struct{}
-	state      string
-	code       string
-	paused     bool
-	due        time.Time
-	metadata   managedMetadata
-	redirect   redirectChallenge
+	cachePath      string
+	fileRoot       string
+	policyPath     string
+	active         *managedAttempt
+	sequence       uint64
+	wake           chan struct{}
+	state          string
+	code           string
+	paused         bool
+	due            time.Time
+	metadata       managedMetadata
+	redirect       redirectChallenge
+	policyRevision uint64
+	policyBroken   bool
 }
 
 type managedAttempt struct {
@@ -200,24 +202,12 @@ func (f *Fetcher[V]) refreshManaged(manual bool, challenge string, remember bool
 			metadata.UpdatedAt = millis(next.modifiedAt)
 		}
 	}
-	if !next.notModified && m.cachePath != "" {
-		metadata.ETag, metadata.Endpoint = next.etag, next.endpoint
-		if remember && next.usedChallenge {
-			metadata.Confirmed = challenge
+	if code := f.commitManaged(ctx, next, &metadata, challenge, remember); code != "" {
+		if ctx.Err() != nil {
+			return f.managedStatusLocked(), "RESOURCE_CANCELLED"
 		}
-		if err := writeManagedCache(ctx, m.cachePath, next.body, metadata); err != nil {
-			if ctx.Err() != nil {
-				return f.managedStatusLocked(), "RESOURCE_CANCELLED"
-			}
-			m.metadata.CheckedAt = millis(now)
-			return f.managedFailureLocked(managedInput{code: "RESOURCE_CACHE_WRITE_FAILED"}, now)
-		}
-	}
-	if m.paused || m.redirect.id != "" {
-		if err := m.persistPolicy(false, redirectChallenge{}); err != nil {
-			m.metadata.CheckedAt = millis(now)
-			return f.managedFailureLocked(managedInput{code: "RESOURCE_POLICY_WRITE_FAILED"}, now)
-		}
+		m.metadata.CheckedAt = millis(now)
+		return f.managedFailureLocked(managedInput{code: code}, now)
 	}
 	m.metadata = metadata
 	f.updatedAt = time.UnixMilli(metadata.UpdatedAt)
@@ -234,6 +224,50 @@ func (f *Fetcher[V]) refreshManaged(manual bool, challenge string, remember bool
 	f.backoff.Reset()
 	f.planManagedLocked(now, f.interval)
 	return f.managedStatusLocked(), ""
+}
+
+func (f *Fetcher[V]) commitManaged(ctx context.Context, next managedInput, metadata *managedMetadata, challenge string, remember bool) string {
+	m := f.managed
+	hasControl := m.paused || m.redirect.id != ""
+	if m.policyBroken {
+		// Restore a durable pause before trying to publish. If cache
+		// replacement then fails, the recovery cannot silently unpause.
+		if err := m.persistPolicy(true, m.redirect); err != nil {
+			return "RESOURCE_POLICY_WRITE_FAILED"
+		}
+	}
+	if m.cachePath == "" {
+		if hasControl {
+			if err := m.persistPolicy(false, redirectChallenge{}); err != nil {
+				return "RESOURCE_POLICY_WRITE_FAILED"
+			}
+		}
+		return ""
+	}
+	body := next.body
+	if next.notModified {
+		if !hasControl {
+			return ""
+		}
+		cachedBody, cached, err := readManagedCache(m.cachePath)
+		if err != nil || cached.Digest != m.metadata.Digest {
+			return "RESOURCE_CACHE_READ_FAILED"
+		}
+		body = cachedBody
+	} else {
+		metadata.ETag, metadata.Endpoint = next.etag, next.endpoint
+	}
+	if remember && next.usedChallenge {
+		metadata.Confirmed = challenge
+	}
+	// The exact record that publishes the bytes also consumes the verified
+	// pause or challenge. A newer control record still wins at reopen.
+	metadata.PolicyRevision = m.policyRevision
+	metadata.Digest = cacheDigest(body)
+	if err := writeManagedCache(ctx, m.cachePath, body, *metadata); err != nil {
+		return "RESOURCE_CACHE_WRITE_FAILED"
+	}
+	return ""
 }
 
 func (f *Fetcher[V]) managedFailureLocked(next managedInput, now time.Time) (ManagedStatus, string) {
@@ -271,7 +305,7 @@ func (f *Fetcher[V]) initialManaged() error {
 	var code string
 	cached := f.restoreManagedCache()
 	f.restoreManagedPolicy()
-	if !cached {
+	if !cached || f.vehicle.Type() == P.File {
 		_, code = f.refreshManaged(false, "", false)
 	}
 	if f.vehicle.Type() == P.File && f.ctx.Err() == nil {
