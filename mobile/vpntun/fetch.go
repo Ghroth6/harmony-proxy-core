@@ -48,7 +48,7 @@ func (e *Engine) admitFetch(generation, requestID uint64, cancel context.CancelF
 		return "HTTP_REQUEST_INVALID"
 	}
 	if generation == 0 || e.last.Generation != generation || e.last.State != "running" ||
-		e.transport == nil || e.transport.Err() != nil || !e.protected.Ready(generation) {
+		(e.transport != nil && (e.transport.Err() != nil || !e.protected.Ready(generation))) {
 		return "HTTP_RUNTIME_UNAVAILABLE"
 	}
 	e.requests.mu.Lock()

@@ -32,6 +32,7 @@ type Gate struct {
 	generation   uint64
 	callback     Callback
 	accepting    bool
+	pureProxy    bool
 	active       map[uint64]bool
 	nextRequest  uint64
 	observations []ProbeReceipt
@@ -76,6 +77,10 @@ func (g *Gate) socketControl(generation uint64, _, _ string, conn syscall.RawCon
 		g.mu.Unlock()
 		return Error{Inactive}
 	}
+	if g.pureProxy {
+		g.mu.Unlock()
+		return nil // this explicitly chosen run owns no system traffic capture
+	}
 	if g.nextRequest == 0x7fffffffffffffff {
 		g.mu.Unlock()
 		return Error{Failed}
@@ -95,7 +100,7 @@ func (g *Gate) Register(generation uint64, callback Callback) int32 {
 	if generation == 0 || generation > 0x7fffffff || callback == nil {
 		return Invalid
 	}
-	if g.callback != nil {
+	if g.callback != nil || g.accepting {
 		return Busy
 	}
 	if generation <= g.generation {
@@ -107,6 +112,22 @@ func (g *Gate) Register(generation uint64, callback Callback) int32 {
 	return Success
 }
 
+// BeginProxy admits ordinary sockets only in the explicit no-TUN mode.
+// A concurrent VPN registration or unfinished close keeps the gate occupied.
+func (g *Gate) BeginProxy(generation uint64) int32 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if generation == 0 || generation > 0x7fffffff || generation <= g.generation {
+		return Invalid
+	}
+	if g.callback != nil || g.accepting {
+		return Busy
+	}
+	g.generation, g.pureProxy, g.accepting = generation, true, true
+	g.observations = nil
+	return Success
+}
+
 func (g *Gate) Unregister(generation uint64) int32 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -114,6 +135,7 @@ func (g *Gate) Unregister(generation uint64) int32 {
 		return Inactive
 	}
 	g.accepting = false
+	g.pureProxy = false
 	if len(g.active) != 0 {
 		return Busy
 	}
@@ -128,7 +150,7 @@ func (g *Gate) ProtectSocket(generation, requestID uint64, conn syscall.RawConn)
 		return Invalid
 	}
 	g.mu.Lock()
-	if !g.accepting || generation != g.generation {
+	if !g.accepting || generation != g.generation || g.callback == nil {
 		g.mu.Unlock()
 		return Inactive
 	}

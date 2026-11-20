@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
@@ -26,7 +27,23 @@ type Snapshot struct {
 	Code       string `json:"code"`
 }
 
-// Engine serializes ownership of the process-wide Mihomo configuration and TUN.
+type ProxyOptions struct {
+	Home              string `json:"home"`
+	NetworkGeneration uint64 `json:"networkGeneration"`
+}
+
+const (
+	startPending = iota
+	startCancelled
+	startCommitted
+)
+
+type startup struct {
+	generation uint64
+	state      atomic.Uint32
+}
+
+// Engine serializes ownership of the process-wide Mihomo configuration.
 // Use one Engine per library process.
 type Engine struct {
 	mu           sync.Mutex
@@ -38,6 +55,7 @@ type Engine struct {
 	closeErr     error
 	requests     subscriptionRequests
 	networkLease *network.Lease
+	startup      atomic.Pointer[startup]
 }
 
 func NewEngine(gate *protection.Gate) *Engine {
@@ -47,11 +65,29 @@ func NewEngine(gate *protection.Gate) *Engine {
 // Start consumes the device. The configuration bytes are the effective input
 // selected by the application for this operation.
 func (e *Engine) Start(generation uint64, device PacketDevice, input []byte, options Options) Snapshot {
+	if device == nil {
+		return Snapshot{Generation: generation, State: "stopped", Code: "VPN_DESCRIPTOR_SETUP_FAILED"}
+	}
+	return e.start(generation, device, input, options)
+}
+
+// StartProxy activates only explicit listeners, with no system TUN or VPN
+// protection callback. The same configuration and network ownership apply.
+func (e *Engine) StartProxy(generation uint64, input []byte, options ProxyOptions) Snapshot {
+	return e.start(generation, nil, input, Options{Home: options.Home, NetworkGeneration: options.NetworkGeneration})
+}
+
+func (e *Engine) start(generation uint64, device PacketDevice, input []byte, options Options) Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if generation != 0 && generation == e.last.Generation {
 		if result := rejectDevice(generation, device, ""); result.State == "cleanup-failed" {
 			return result
+		}
+		if e.last.State == "running" && (device != nil) != (e.transport != nil) {
+			conflict := e.last
+			conflict.Code = "VPN_RUN_MODE_MISMATCH"
+			return conflict
 		}
 		return e.last
 	}
@@ -62,10 +98,14 @@ func (e *Engine) Start(generation uint64, device PacketDevice, input []byte, opt
 		return rejectDevice(generation, device, "VPN_RUN_BUSY")
 	}
 	e.last = Snapshot{Generation: generation, State: "stopped"}
+	attempt := &startup{generation: generation}
+	e.startup.Store(attempt)
+	defer e.startup.Store(nil)
+	vpn := device != nil
 	if !profile.EnterRuntime() {
 		return e.failStart(device, "VPN_PREPARATION_PROCESS")
 	}
-	if !e.protected.Ready(generation) {
+	if vpn && !e.protected.Ready(generation) {
 		return e.failStart(device, "VPN_PROTECTION_UNAVAILABLE")
 	}
 	lease, code := network.Acquire(options.NetworkGeneration)
@@ -80,8 +120,12 @@ func (e *Engine) Start(generation uint64, device PacketDevice, input []byte, opt
 	if err != nil {
 		return e.failStart(device, "VPN_CONFIG_INVALID")
 	}
-	if _, err := parseOptions(options); err != nil {
-		return e.failStart(device, "VPN_TUN_OPTIONS_INVALID")
+	if vpn {
+		if _, err := parseOptions(options); err != nil {
+			return e.failStart(device, "VPN_TUN_OPTIONS_INVALID")
+		}
+	} else if !requestsExplicitListener(raw) {
+		return e.failStart(device, "PROXY_NO_USABLE_ENTRY")
 	}
 	if !filepath.IsAbs(options.Home) {
 		return e.failStart(device, "VPN_HOME_INVALID")
@@ -97,32 +141,51 @@ func (e *Engine) Start(generation uint64, device PacketDevice, input []byte, opt
 		C.SetHomeDir(home)
 		e.home = home
 	}
+	if attempt.state.Load() == startCancelled {
+		return e.failStart(device, "VPN_START_CANCELLED")
+	}
+	if !vpn && e.protected.BeginProxy(generation) != protection.Success {
+		return e.failStart(device, "PROXY_SOCKET_ADMISSION_FAILED")
+	}
+	if attempt.state.Load() == startCancelled {
+		return e.failStart(device, "VPN_START_CANCELLED")
+	}
 	configuration, err := config.ParseRawConfig(raw)
 	if err != nil {
 		return e.failStart(device, "VPN_CONFIG_INVALID")
 	}
 	e.applied = true
-	executor.ApplyConfig(configuration, true)
+	executor.ApplyConfigSuspended(configuration, true)
+	if attempt.state.Load() == startCancelled {
+		return e.failStart(device, "VPN_START_CANCELLED")
+	}
 	if !bindingsReady(configuration) {
-		e.last = rejectDevice(generation, device, "VPN_LISTENER_NOT_READY")
-		if e.last.State == "cleanup-failed" {
-			e.closeErr = errors.New("VPN descriptor release failed")
+		return e.failStart(device, "VPN_LISTENER_NOT_READY")
+	}
+	if vpn {
+		e.transport, err = Open(context.Background(), device, options, tunnel.Tunnel)
+		if err != nil {
+			var failure *openFailure
+			if errors.As(err, &failure) {
+				e.closeErr = errors.Join(e.closeErr, failure.cleanup)
+			}
+			return e.stopLocked("VPN_TUN_START_FAILED")
 		}
-		return e.stopLocked(e.last.Code)
-	}
-	e.transport, err = Open(context.Background(), device, options, tunnel.Tunnel)
-	if err != nil {
-		var failure *openFailure
-		if errors.As(err, &failure) {
-			e.closeErr = errors.Join(e.closeErr, failure.cleanup)
+		if e.transport.Err() != nil {
+			return e.stopLocked("VPN_TUN_IO_FAILED")
 		}
-		return e.stopLocked("VPN_TUN_START_FAILED")
 	}
-	if e.transport.Err() != nil {
-		return e.stopLocked("VPN_TUN_IO_FAILED")
+	if !attempt.state.CompareAndSwap(startPending, startCommitted) {
+		return e.stopLocked("VPN_START_CANCELLED")
 	}
+	tunnel.OnRunning()
 	e.last = Snapshot{Generation: generation, State: "running"}
 	return e.last
+}
+
+func requestsExplicitListener(raw *config.RawConfig) bool {
+	return raw.Port != 0 || raw.SocksPort != 0 || raw.MixedPort != 0 ||
+		raw.ShadowSocksConfig != "" || raw.VmessConfig != "" || raw.TuicServer.Enable || len(raw.Listeners) != 0
 }
 
 func bindingsReady(cfg *config.Config) bool {
@@ -139,8 +202,10 @@ func bindingsReady(cfg *config.Config) bool {
 }
 
 func rejectDevice(generation uint64, device PacketDevice, code string) Snapshot {
-	if err := device.Close(); err != nil {
-		return Snapshot{Generation: generation, State: "cleanup-failed", Code: "VPN_DESCRIPTOR_RELEASE_FAILED"}
+	if device != nil {
+		if err := device.Close(); err != nil {
+			return Snapshot{Generation: generation, State: "cleanup-failed", Code: "VPN_DESCRIPTOR_RELEASE_FAILED"}
+		}
 	}
 	return Snapshot{Generation: generation, State: "stopped", Code: code}
 }
@@ -154,6 +219,11 @@ func (e *Engine) failStart(device PacketDevice, code string) Snapshot {
 }
 
 func (e *Engine) Stop(generation uint64) Snapshot {
+	if attempt := e.startup.Load(); attempt != nil && attempt.generation == generation &&
+		attempt.state.CompareAndSwap(startPending, startCancelled) {
+		// Close fresh physical socket admission while upstream apply unwinds.
+		_ = e.protected.Unregister(generation)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if generation == 0 || generation != e.last.Generation {
@@ -179,8 +249,7 @@ func (e *Engine) stopLocked(code string) Snapshot {
 		})
 		defaults, err := config.Parse(nil)
 		if err == nil {
-			executor.ApplyConfig(defaults, true)
-			tunnel.OnSuspend()
+			executor.ApplyConfigSuspended(defaults, true)
 			if !bindingsReady(defaults) {
 				err = errors.New("VPN reset did not release listeners")
 			}

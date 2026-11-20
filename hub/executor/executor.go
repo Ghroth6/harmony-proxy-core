@@ -82,6 +82,16 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 
 // ApplyConfig dispatch configure to all parts without ExternalController
 func ApplyConfig(cfg *config.Config, force bool) {
+	applyConfig(cfg, force, true)
+}
+
+// ApplyConfigSuspended prepares the configuration and its enabled listeners.
+// External ingress stays suspended until the caller confirms its resources.
+func ApplyConfigSuspended(cfg *config.Config, force bool) {
+	applyConfig(cfg, force, false)
+}
+
+func applyConfig(cfg *config.Config, force, activate bool) {
 	mux.Lock()
 	defer mux.Unlock()
 	log.SetLevel(cfg.General.LogLevel)
@@ -116,7 +126,11 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateProfile(cfg)
 	loadProvider(cfg.RuleProviders)
 	runtime.GC()
-	tunnel.OnRunning()
+	if activate {
+		tunnel.OnRunning()
+	} else {
+		tunnel.OnSuspend()
+	}
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()

@@ -43,13 +43,17 @@ func cb_vpn_start_v1(generation C.uint64_t, ownedFD C.int32_t, configuration *C.
 	}
 	var options vpntun.Options
 	wire := C.GoBytes(unsafe.Pointer(optionsJSON), C.int(optionsSize))
-	decoder := json.NewDecoder(bytes.NewReader(wire))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&options) != nil || decoder.Decode(new(any)) != io.EOF {
+	if !decodeRunOptions(wire, &options) {
 		return writeReceipt(invalidVpnRequest(id, device), output, outputSize)
 	}
 	input := C.GoBytes(unsafe.Pointer(configuration), C.int(configurationSize))
 	return writeReceipt(mobileVpn.Start(id, device, input, options), output, outputSize)
+}
+
+func decodeRunOptions(bytesJSON []byte, options any) bool {
+	decoder := json.NewDecoder(bytes.NewReader(bytesJSON))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(options) == nil && decoder.Decode(new(any)) == io.EOF
 }
 
 func invalidVpnRequest(generation uint64, device vpntun.PacketDevice) vpntun.Snapshot {

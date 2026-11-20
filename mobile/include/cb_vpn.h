@@ -17,6 +17,13 @@ int32_t cb_vpn_start_v1(uint64_t generation, int32_t owned_fd,
     uint8_t *configuration, uint32_t configuration_size,
     uint8_t *options_json, uint32_t options_size,
     uint8_t **output, uint32_t *output_size);
+// Pure proxy has no TUN descriptor or VPN protection registration. Options
+// JSON contains private home and networkGeneration.
+int32_t cb_proxy_start_v1(uint64_t generation,
+    uint8_t *configuration, uint32_t configuration_size,
+    uint8_t *options_json, uint32_t options_size,
+    uint8_t **output, uint32_t *output_size);
+// Stop and query address the shared process run in either mode.
 int32_t cb_vpn_stop_v1(uint64_t generation, uint8_t **output, uint32_t *output_size);
 int32_t cb_vpn_query_v1(uint64_t generation, uint8_t **output, uint32_t *output_size);
 
