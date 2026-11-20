@@ -164,20 +164,24 @@ func vpnTestHome(t *testing.T) string {
 func mixedPortFixture(t *testing.T) (*net.TCPAddr, *net.UDPConn) {
 	t.Helper()
 	host := net.IPv4(127, 0, 0, 1)
-	for attempt := 0; attempt < 8; attempt++ {
-		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: host})
-		if err != nil {
-			t.Fatal(err)
-		}
-		address := &net.TCPAddr{IP: host, Port: udp.LocalAddr().(*net.UDPAddr).Port}
+	// Windows can assign protocol-specific ephemeral port exclusions. Probe
+	// both transports in the test range and retain only a port proven usable.
+	for attempt := 0; attempt < 24; attempt++ {
+		port := 20000 + (os.Getpid()+attempt)%20000
+		address := &net.TCPAddr{IP: host, Port: port}
 		tcp, err := net.ListenTCP("tcp4", address)
 		if err != nil {
-			_ = udp.Close()
 			continue
 		}
+		udp, udpErr := net.ListenUDP("udp4", &net.UDPAddr{IP: host, Port: port})
 		if err = tcp.Close(); err != nil {
-			_ = udp.Close()
+			if udp != nil {
+				_ = udp.Close()
+			}
 			t.Fatal(err)
+		}
+		if udpErr != nil {
+			continue
 		}
 		return address, udp
 	}
