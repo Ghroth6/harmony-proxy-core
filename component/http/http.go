@@ -69,33 +69,55 @@ func HttpRequest(ctx context.Context, url, method string, header map[string][]st
 
 	transport := &http.Transport{
 		// from http.DefaultTransport
-		DisableKeepAlives:     runtime.GOOS == "android",
+		DisableKeepAlives:     opt.disableKeepAlives || runtime.GOOS == "android",
 		MaxIdleConns:          100,
 		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if opt.dialer != nil {
 				return opt.dialer.DialContext(ctx, network, address)
 			}
 			if conn, err := inner.HandleTcp(inner.GetTunnel(), address, opt.specialProxy); err == nil {
+				if opt.observeDial != nil {
+					opt.observeDial(true)
+				}
 				return conn, nil
+			}
+			if opt.observeDial != nil {
+				opt.observeDial(false)
 			}
 			return dialer.DialContext(ctx, network, address)
 		},
 		TLSClientConfig: tlsConfig,
 	}
 
-	client := http.Client{Transport: transport}
+	client := http.Client{Transport: transport, CheckRedirect: opt.checkRedirect}
 	return client.Do(req)
 }
 
 type Option func(opt *option)
 
 type option struct {
-	specialProxy string
-	dialer       C.Dialer
-	caOption     ca.Option
+	specialProxy      string
+	dialer            C.Dialer
+	caOption          ca.Option
+	checkRedirect     func(*http.Request, []*http.Request) error
+	observeDial       func(usedInner bool)
+	disableKeepAlives bool
+}
+
+// WithTransferPolicy sets redirect handling and observes each dial handoff.
+// The observer sees whether the inner transport took ownership synchronously.
+func WithTransferPolicy(checkRedirect func(*http.Request, []*http.Request) error, observeDial func(usedInner bool)) Option {
+	return func(opt *option) {
+		opt.checkRedirect = checkRedirect
+		opt.observeDial = observeDial
+		opt.disableKeepAlives = true
+	}
 }
 
 func WithSpecialProxy(name string) Option {

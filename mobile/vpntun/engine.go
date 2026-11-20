@@ -35,6 +35,7 @@ type Engine struct {
 	transport *Transport
 	applied   bool
 	closeErr  error
+	requests  subscriptionRequests
 }
 
 func NewEngine(gate *protection.Gate) *Engine {
@@ -174,6 +175,7 @@ func (e *Engine) stopLocked(code string) Snapshot {
 	if e.applied {
 		tunnel.OnSuspend()
 	}
+	e.requests.stop()
 	protectionResult := e.protected.Unregister(e.last.Generation)
 	if e.transport != nil {
 		e.closeErr = errors.Join(e.closeErr, e.transport.Close())

@@ -3,29 +3,23 @@
 package vpntun_test
 
 import (
+	"context"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/mobile/protection"
 	"github.com/metacubex/mihomo/mobile/vpntun"
 )
 
 func TestVpnNeedsProtectionAndReleasesItsRealListener(t *testing.T) {
-	// Mihomo's persisted cache and dialer are process-owned. Keep the test's
-	// home in a parent-owned directory so it can be removed after process exit.
-	const fixtureHome = "CLASHOH_VPN_TEST_HOME"
-	home := os.Getenv(fixtureHome)
+	home := vpnTestHome(t)
 	if home == "" {
-		child := exec.Command(os.Args[0], "-test.run=^TestVpnNeedsProtectionAndReleasesItsRealListener$", "-test.v")
-		child.Env = append(os.Environ(), fixtureHome+"="+t.TempDir())
-		output, err := child.CombinedOutput()
-		if err != nil {
-			t.Fatalf("VPN process test failed: %v\n%s", err, output)
-		}
-		t.Logf("%s", output)
 		return
 	}
 	var gate protection.Gate
@@ -93,6 +87,77 @@ func TestVpnNeedsProtectionAndReleasesItsRealListener(t *testing.T) {
 			_ = rebound.Close()
 		}
 	}
+}
+
+func TestRunningSubscriptionFetchStopsWithItsGeneration(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	var gate protection.Gate
+	if status := gate.InstallDialerHook(); status != protection.Success {
+		t.Fatalf("install hook: %d", status)
+	}
+	started := make(chan struct{}, 1)
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/available" {
+			_, _ = fmt.Fprint(w, "mode: rule\n")
+			return
+		}
+		started <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer source.Close()
+	engine := vpntun.NewEngine(&gate)
+	if got := engine.Fetch(context.Background(), 1, 1, source.URL, 64); got.Code != "HTTP_RUNTIME_UNAVAILABLE" {
+		t.Fatalf("stopped core accepted a runtime request: %+v", got)
+	}
+	if status := gate.Register(1, func(_, _ uint64, _ uintptr) int32 { return protection.Success }); status != protection.Success {
+		t.Fatalf("register: %d", status)
+	}
+	options := vpntun.Options{MTU: 1500, Addresses: []string{"198.18.0.1/24"}, Home: home}
+	if run := engine.Start(1, &packetDevice{}, []byte("mode: rule\nrules:\n  - MATCH,DIRECT\n"), options); run.State != "running" {
+		t.Fatalf("start: %+v", run)
+	}
+	reply := engine.Fetch(context.Background(), 1, 1, source.URL+"/available", 64)
+	if reply.Code != "" || reply.Route != "inner" || string(reply.Body) != "mode: rule\n" {
+		t.Fatalf("running download did not use the current rules: %+v", reply)
+	}
+	done := make(chan string, 1)
+	go func() {
+		result := engine.Fetch(context.Background(), 1, 2, source.URL, 64)
+		done <- result.Route + ":" + result.Code
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("running request never reached the source")
+	}
+	if snapshot := engine.Stop(1); snapshot.State != "stopped" {
+		t.Fatalf("stop: %+v", snapshot)
+	}
+	if result := <-done; result != "inner:HTTP_CANCELLED" {
+		t.Fatalf("stopped generation published or changed route: %s", result)
+	}
+	if engine.CancelFetch(1, 2) {
+		t.Fatal("stopped generation retained its completed request")
+	}
+}
+
+func vpnTestHome(t *testing.T) string {
+	t.Helper()
+	const fixtureHome = "CLASHOH_VPN_TEST_HOME"
+	if home := os.Getenv(fixtureHome); home != "" {
+		return home
+	}
+	child := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=15s", "-test.v")
+	child.Env = append(os.Environ(), fixtureHome+"="+t.TempDir())
+	output, err := child.CombinedOutput()
+	if err != nil {
+		t.Fatalf("VPN process test failed: %v\n%s", err, output)
+	}
+	t.Logf("%s", output)
+	return ""
 }
 
 func freeLocalAddress(t *testing.T) *net.TCPAddr {
