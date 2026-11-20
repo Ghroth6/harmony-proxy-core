@@ -88,7 +88,8 @@ func (bp *baseProvider) Count() int {
 }
 
 func (bp *baseProvider) Match(metadata *C.Metadata, helper C.RuleMatchHelper) bool {
-	return bp.currentStrategy().Match(metadata, helper)
+	strategy := bp.currentStrategy()
+	return strategy != nil && strategy.Match(metadata, helper)
 }
 
 func (bp *baseProvider) Strategy() any {

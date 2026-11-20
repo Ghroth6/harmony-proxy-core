@@ -168,6 +168,8 @@ func changeRuleResource(request RuleResourceRequest, provider P.RuleProvider) ([
 		status, code = rules.RefreshManaged("", false)
 	case request.Action == "confirm" && request.Attempt == 0 && len(request.Challenge) == 64:
 		status, code = rules.RefreshManaged(request.Challenge, request.Remember)
+	case request.Action == "abort" && request.Attempt == 0 && len(request.Challenge) == 64 && !request.Remember:
+		status, code = rules.AbortManaged(request.Challenge)
 	case request.Action == "cancel" && request.Attempt > 0 && request.Challenge == "" && !request.Remember:
 		status, code = rules.CancelManaged(request.Attempt)
 	default:

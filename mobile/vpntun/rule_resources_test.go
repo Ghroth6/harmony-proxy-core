@@ -3,19 +3,27 @@
 package vpntun_test
 
 import (
+	"bytes"
+	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	C "github.com/metacubex/mihomo/constant"
+	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/mobile/profile"
 	"github.com/metacubex/mihomo/mobile/protection"
 	"github.com/metacubex/mihomo/mobile/vpntun"
+	RP "github.com/metacubex/mihomo/rules/provider"
 	"github.com/metacubex/mihomo/tunnel"
 )
 
@@ -49,8 +57,17 @@ func TestActiveRuleProviderUsesAcceptedBytesAndRealRuleSet(t *testing.T) {
 
 	port, udp := mixedPortFixture(t)
 	defer udp.Close()
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "traffic arrived for "+r.Host)
+	}))
+	defer target.Close()
+	oldURL := strings.Replace(target.URL, "127.0.0.1", "old.example", 1)
+	newURL := strings.Replace(target.URL, "127.0.0.1", "new.example", 1)
 	input := []byte(fmt.Sprintf(`mode: rule
 port: %d
+hosts:
+  old.example: 127.0.0.1
+  new.example: 127.0.0.1
 rule-providers:
   remote:
     type: http
@@ -109,6 +126,8 @@ rules: ['RULE-SET,remote,REJECT', 'RULE-SET,local,REJECT', 'RULE-SET,fixed,REJEC
 		t.Fatalf("actual provider list: %+v", list)
 	}
 	assertRoute("old.example", "REJECT")
+	assertRejectedThroughHTTP(t, port, oldURL)
+	queryProxy(t, "http", port, newURL, "traffic arrived for "+strings.TrimPrefix(newURL, "http://"))
 	assertRoute("file.example", "REJECT")
 	assertRoute("inline.example", "REJECT")
 	if unchanged := request("update", "remote"); unchanged.Code != "" || unchanged.Items[0].State != "unchanged" {
@@ -137,6 +156,8 @@ rules: ['RULE-SET,remote,REJECT', 'RULE-SET,local,REJECT', 'RULE-SET,fixed,REJEC
 	mu.Unlock()
 	assertRoute("old.example", "DIRECT")
 	assertRoute("new.example", "REJECT")
+	queryProxy(t, "http", port, oldURL, "traffic arrived for "+strings.TrimPrefix(oldURL, "http://"))
+	assertRejectedThroughHTTP(t, port, newURL)
 
 	mu.Lock()
 	entered, release = make(chan struct{}), make(chan struct{})
@@ -179,4 +200,287 @@ rules: ['RULE-SET,remote,REJECT', 'RULE-SET,local,REJECT', 'RULE-SET,fixed,REJEC
 		t.Fatalf("accepted empty list must resume and remove old matches: %+v", empty)
 	}
 	assertRoute("new.example", "DIRECT")
+}
+
+func assertRejectedThroughHTTP(t *testing.T, port *net.TCPAddr, target string) {
+	t.Helper()
+	proxy := &url.URL{Scheme: "http", Host: port.String()}
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true}, Timeout: 3 * time.Second}
+	response, err := client.Get(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusBadGateway {
+		t.Fatalf("request selected REJECT but HTTP status was %d", response.StatusCode)
+	}
+}
+
+func TestRuleProviderMRSUsesNativeParserAndPreservesAcceptedFile(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	path := filepath.Join(home, "resource.mrs")
+	var mrs bytes.Buffer
+	if err := RP.ConvertToMrs([]byte("first.example\n"), P.Domain, P.TextRule, &mrs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, mrs.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	port, udp := mixedPortFixture(t)
+	defer udp.Close()
+	text := fmt.Sprintf(`mode: rule
+port: %d
+rule-providers:
+  file-mrs:
+    type: file
+    behavior: domain
+    format: mrs
+    path: resource.mrs
+rules: ['RULE-SET,file-mrs,REJECT', 'MATCH,DIRECT']
+`, port.Port)
+	publishTestNetwork(t, 1)
+	var gate protection.Gate
+	if gate.InstallDialerHook() != protection.Success {
+		t.Fatal("install route hook")
+	}
+	engine := vpntun.NewEngine(&gate)
+	t.Cleanup(func() { engine.Stop(1) })
+	const identity = "mrs-fixture"
+	if result := engine.StartProxy(1, []byte(text), vpntun.ProxyOptions{Home: home, NetworkGeneration: 1, ConfigurationID: identity}); result.State != "running" {
+		t.Fatalf("start: %+v", result)
+	}
+	request := vpntun.RuleResourceRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: identity, Action: "update", Name: "file-mrs"}
+	rule := tunnel.Rules()[0]
+	matches := func(domain string) bool {
+		match, target := rule.Match(&C.Metadata{Host: domain}, C.RuleMatchHelper{})
+		return match && target == "REJECT"
+	}
+	if !matches("first.example") || matches("replacement.example") {
+		t.Fatal("initial MRS did not match expected names")
+	}
+	write := func(data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write([]byte("invalid MRS"))
+	retryRuleOperation(t, engine, request, "RESOURCE_INVALID")
+	if !matches("first.example") {
+		t.Fatal("invalid MRS replaced accepted strategy")
+	}
+	mrs.Reset()
+	if err := RP.ConvertToMrs([]byte("replacement.example\n"), P.Domain, P.TextRule, &mrs); err != nil {
+		t.Fatal(err)
+	}
+	write(mrs.Bytes())
+	retryRuleOperation(t, engine, request, "")
+	if !matches("replacement.example") || matches("first.example") {
+		t.Fatal("replacement MRS was not used by the same live RuleSet")
+	}
+}
+
+func retryRuleOperation(t *testing.T, engine *vpntun.Engine, request vpntun.RuleResourceRequest, code string) {
+	t.Helper()
+	for retries := 0; retries < 20; retries++ {
+		reply := engine.RuleResources(request)
+		if reply.Code != "RESOURCE_BUSY" {
+			if reply.Code != code {
+				t.Fatalf("unexpected rule operation: %+v, want %s", reply, code)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("file watcher did not yield to manual matching")
+}
+
+func TestRuleProviderDowngradeConsentAndAbortFollowExactSourceAcrossRebuild(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	var cleartext, secureCalls atomic.Int64
+	var path atomic.Value
+	path.Store("/original")
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		cleartext.Add(1)
+		fmt.Fprintf(w, "%s.example\n", strings.TrimPrefix(request.URL.Path, "/"))
+	}))
+	defer receiver.Close()
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		secureCalls.Add(1)
+		http.Redirect(w, request, receiver.URL+path.Load().(string), http.StatusFound)
+	}))
+	defer secure.Close()
+	port, udp := mixedPortFixture(t)
+	defer udp.Close()
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: secure.Certificate().Raw})
+	raw := fmt.Sprintf(`mode: rule
+port: %d
+tls:
+  custom-certifactes:
+    - |
+%s
+rule-providers:
+  source:
+    type: http
+    behavior: domain
+    format: text
+    url: %s
+rules: ['RULE-SET,source,REJECT', 'MATCH,DIRECT']
+`, port.Port, "        "+strings.ReplaceAll(strings.TrimSpace(string(certificate)), "\n", "\n        "), secure.URL)
+	var gate protection.Gate
+	if gate.InstallDialerHook() != protection.Success {
+		t.Fatal("install route hook")
+	}
+	engine := vpntun.NewEngine(&gate)
+	const identity = "https-fixture"
+	start := func(generation uint64) {
+		t.Helper()
+		publishTestNetwork(t, generation)
+		t.Cleanup(func() { engine.Stop(generation) })
+		if result := engine.StartProxy(generation, []byte(raw), vpntun.ProxyOptions{Home: home, NetworkGeneration: generation, ConfigurationID: identity}); result.State != "running" {
+			t.Fatalf("start: %+v", result)
+		}
+	}
+	start(1)
+	request := vpntun.RuleResourceRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: identity, Action: "list"}
+	list := engine.RuleResources(request)
+	if list.Code != "" || len(list.Items) != 1 || list.Items[0].Code != "RESOURCE_HTTPS_DOWNGRADE" || cleartext.Load() != 0 || secureCalls.Load() != 1 {
+		t.Fatalf("initial redirect must stop before plaintext: %+v, requests %d/%d", list, secureCalls.Load(), cleartext.Load())
+	}
+	confirm := request
+	confirm.Name, confirm.Action, confirm.Challenge, confirm.Remember = "source", "confirm", list.Items[0].Challenge, true
+	if receipt := engine.RuleResources(confirm); receipt.Code != "" || cleartext.Load() != 1 {
+		t.Fatalf("explicit consent: %+v, cleartext %d", receipt, cleartext.Load())
+	}
+	update := request
+	update.Name, update.Action = "source", "update"
+	if receipt := engine.RuleResources(update); receipt.Code != "" || cleartext.Load() != 2 {
+		t.Fatalf("remembered consent: %+v, cleartext %d", receipt, cleartext.Load())
+	}
+	path.Store("/different")
+	changed := engine.RuleResources(update)
+	if changed.Code != "RESOURCE_HTTPS_DOWNGRADE" || changed.Items[0].Challenge == confirm.Challenge || cleartext.Load() != 2 {
+		t.Fatalf("changed HTTP destination reused a grant: %+v", changed)
+	}
+	abort := update
+	abort.Action, abort.Challenge = "abort", changed.Items[0].Challenge
+	if receipt := engine.RuleResources(abort); receipt.Code != "" || !receipt.Items[0].Paused {
+		t.Fatalf("explicit abort: %+v", receipt)
+	}
+	engine.Stop(1)
+	start(2)
+	request.Generation = 2
+	list = engine.RuleResources(request)
+	if list.Code != "" || !list.Items[0].Paused || list.Items[0].RuleCount != 1 || cleartext.Load() != 2 {
+		t.Fatalf("rebuilt source lost last accepted content or pause: %+v", list)
+	}
+}
+
+func TestRuleProviderRetriesARealFailureAndRetiresLateResultsOnReload(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	var calls atomic.Int64
+	active := make(chan struct{})
+	release := make(chan struct{})
+	var unblock sync.Once
+	original := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 2:
+			fmt.Fprintln(w, "first.example")
+		default:
+			close(active)
+			<-release
+			fmt.Fprintln(w, "obsolete.example")
+		}
+	}))
+	defer original.Close()
+	defer unblock.Do(func() { close(release) })
+	replacement := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintln(w, "second.example")
+	}))
+	defer replacement.Close()
+	port, udp := mixedPortFixture(t)
+	defer udp.Close()
+	makeInput := func(address string, interval int) []byte {
+		return []byte(fmt.Sprintf(`mode: rule
+port: %d
+rule-providers:
+  remote:
+    type: http
+    behavior: domain
+    format: text
+    url: %s
+    interval: %d
+rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
+`, port.Port, address, interval))
+	}
+	publishTestNetwork(t, 1)
+	var gate protection.Gate
+	if gate.InstallDialerHook() != protection.Success {
+		t.Fatal("install route hook")
+	}
+	engine := vpntun.NewEngine(&gate)
+	t.Cleanup(func() { engine.Stop(1) })
+	const identity = "reload-rule-fixture"
+	options := vpntun.ProxyOptions{Home: home, NetworkGeneration: 1, ConfigurationID: identity}
+	if started := engine.StartProxy(1, makeInput(original.URL, 4), options); started.State != "running" {
+		t.Fatalf("start: %+v", started)
+	}
+	item := func(revision uint64) vpntun.RuleResourceItem {
+		t.Helper()
+		list := engine.RuleResources(vpntun.RuleResourceRequest{Generation: 1, ProfileRevision: revision, ConfigurationID: identity, Action: "list"})
+		if list.Code != "" || len(list.Items) != 1 {
+			t.Fatalf("list revision %d: %+v", revision, list)
+		}
+		return list.Items[0]
+	}
+	failed := item(1)
+	if failed.State != "failed" || failed.Paused || failed.RetryAt-failed.CheckedAt != 4000 || calls.Load() != 1 {
+		t.Fatalf("ordinary error did not schedule a real retry: %+v", failed)
+	}
+	deadline := time.Now().Add(6 * time.Second)
+	for item(1).State != "updated" && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if calls.Load() != 2 || item(1).State != "updated" {
+		t.Fatalf("automatic retry did not adopt: %+v (%d requests)", item(1), calls.Load())
+	}
+	request := vpntun.RuleResourceRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: identity, Action: "update", Name: "remote"}
+	late := make(chan vpntun.RuleResourceReceipt, 1)
+	go func() { late <- engine.RuleResources(request) }()
+	select {
+	case <-active:
+	case <-time.After(2 * time.Second):
+		t.Fatal("late transfer never started")
+	}
+	if applied := engine.Reload(1, 1, makeInput(replacement.URL, 0)); !applied.Applied || applied.ProfileRevision != 2 {
+		t.Fatalf("reload: %+v", applied)
+	}
+	unblock.Do(func() { close(release) })
+	if reply := <-late; reply.Code != "RESOURCE_RUN_CHANGED" || len(reply.Items) != 0 {
+		t.Fatalf("old source returned new authority: %+v", reply)
+	}
+	matches := func(domain string) bool {
+		matched, _ := tunnel.Rules()[0].Match(&C.Metadata{Host: domain}, C.RuleMatchHelper{})
+		return matched
+	}
+	if !matches("second.example") || matches("obsolete.example") {
+		t.Fatal("late body changed new active provider")
+	}
+	if applied := engine.Reload(1, 2, makeInput(original.URL, 4)); !applied.Applied {
+		t.Fatalf("return to original source failed: %+v", applied)
+	}
+	if !matches("first.example") || matches("obsolete.example") || calls.Load() != 3 {
+		t.Fatal("late body mutated the original durable cache")
+	}
 }

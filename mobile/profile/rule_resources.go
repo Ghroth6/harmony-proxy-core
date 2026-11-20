@@ -55,12 +55,22 @@ func RuleResourceDeferral(raw *config.RawConfig) string {
 }
 
 func rulePayloadUsesOtherResources(payload any) bool {
-	lines, _ := payload.([]any)
-	for _, value := range lines {
-		line, _ := value.(string)
+	usesResource := func(line string) bool {
 		kind, _, _, _ := RC.ParseRulePayload(line, false)
-		if config.RuleRequiresResource(kind) {
-			return true
+		return config.RuleRequiresResource(kind)
+	}
+	switch lines := payload.(type) {
+	case []string:
+		for _, line := range lines {
+			if usesResource(line) {
+				return true
+			}
+		}
+	case []any:
+		for _, value := range lines {
+			if line, ok := value.(string); ok && usesResource(line) {
+				return true
+			}
 		}
 	}
 	return false

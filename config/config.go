@@ -686,7 +686,7 @@ func ParseRawConfig(rawCfg *RawConfig) (_ *Config, err error) {
 	parsed := false
 	defer func() {
 		if !parsed {
-			if releaseErr := ReleaseProxyState(proxies, providers); releaseErr != nil {
+			if releaseErr := errors.Join(ReleaseProxyState(proxies, providers), ReleaseRuleProviders(config.RuleProviders)); releaseErr != nil {
 				err = errors.Join(err, releaseErr)
 			}
 		}
