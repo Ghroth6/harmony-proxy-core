@@ -70,12 +70,22 @@ func (s *Server) SetService(service resolver.Service) {
 	s.service = service
 }
 
-// ReCreateServer checks both socket acquisitions. The caller can separately
-// observe readiness and a failure to release previously owned sockets.
-func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) error {
+func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
+	if err := reCreateServer(addr, lc, service, false); err != nil {
+		log.Errorln("DNS server cleanup error: %s", err.Error())
+	}
+}
+
+// ReCreateCheckedServer requires both socket acquisitions for mobile runtime
+// readiness. A failed acquisition is observable through ListenerReady.
+func ReCreateCheckedServer(addr string, lc C.InboundListenConfig, service resolver.Service) error {
+	return reCreateServer(addr, lc, service, true)
+}
+
+func reCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service, requireBoth bool) error {
 	serverMu.Lock()
 	defer serverMu.Unlock()
-	if addr != "" && addr == address && service != nil && server.ready() {
+	if addr != "" && addr == address && service != nil && server.usable(requireBoth) {
 		server.SetService(service)
 		return nil
 	}
@@ -97,41 +107,65 @@ func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Serv
 	packet, err := lc.ListenPacket(context.Background(), "udp", addr)
 	if err != nil {
 		log.Errorln("Start DNS server(UDP) error: %s", err.Error())
-		return nil
+		if requireBoth {
+			return nil
+		}
 	}
 	tcp, err := lc.Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		log.Errorln("Start DNS server(TCP) error: %s", err.Error())
-		return packet.Close()
-	}
-	if err := sockopt.UDPReuseaddr(packet); err != nil {
-		log.Warnln("Failed to Reuse UDP Address: %s", err.Error())
+		if requireBoth {
+			return packet.Close()
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	next := &Server{service: service, context: ctx, cancel: cancel}
-	next.udpServer, err = startDNSSocket(&D.Server{Addr: addr, PacketConn: packet, Handler: next.UDPHandler()})
-	if err != nil {
-		cancel()
-		return errors.Join(packet.Close(), tcp.Close())
+	var cleanup error
+	if packet != nil {
+		if err = sockopt.UDPReuseaddr(packet); err != nil {
+			log.Warnln("Failed to Reuse UDP Address: %s", err.Error())
+		}
+		next.udpServer, err = startDNSSocket(&D.Server{Addr: addr, PacketConn: packet, Handler: next.UDPHandler()})
+		if err != nil {
+			cleanup = packet.Close()
+			if requireBoth {
+				cancel()
+				return errors.Join(cleanup, tcp.Close())
+			}
+		}
 	}
-	next.tcpServer, err = startDNSSocket(&D.Server{Addr: addr, Listener: tcp, Handler: next.TCPHandler()})
-	if err != nil {
-		return errors.Join(tcp.Close(), next.close())
+	if tcp != nil {
+		next.tcpServer, err = startDNSSocket(&D.Server{Addr: addr, Listener: tcp, Handler: next.TCPHandler()})
+		if err != nil {
+			cleanup = errors.Join(cleanup, tcp.Close())
+			if requireBoth {
+				return errors.Join(cleanup, next.close())
+			}
+		}
+	}
+	if !next.usable(requireBoth) {
+		return errors.Join(cleanup, next.close())
 	}
 	server, address = next, addr
-	log.Infoln("DNS server listening over UDP and TCP at: %s", addr)
-	return nil
+	log.Infoln("DNS server listening at %s (UDP: %t, TCP: %t)", addr, server.udpServer.active(), server.tcpServer.active())
+	return cleanup
 }
 
 func ListenerReady(addr string) bool {
 	serverMu.Lock()
 	defer serverMu.Unlock()
-	return addr == address && (addr == "" || server.ready())
+	return addr == address && (addr == "" || server.usable(true))
 }
 
-func (s *Server) ready() bool {
-	return s != nil && s.tcpServer.active() && s.udpServer.active()
+func (s *Server) usable(requireBoth bool) bool {
+	if s == nil {
+		return false
+	}
+	if requireBoth {
+		return s.tcpServer.active() && s.udpServer.active()
+	}
+	return s.tcpServer.active() || s.udpServer.active()
 }
 
 func (s *Server) close() error {
