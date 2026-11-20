@@ -57,7 +57,7 @@ func TestReloadAdoptsRealBindingsInTheSameVpnAndStopsOnBindFailure(t *testing.T)
 		rejected.Code != "RUN_RELOAD_REVISION_MISMATCH" || rejected.ProfileRevision != 1 {
 		t.Fatalf("obsolete reload changed the live run: %+v", rejected)
 	}
-	uncheckable := []byte("proxy-providers:\n  dynamic:\n    type: http\n    url: https://fixture.invalid/providers\n")
+	uncheckable := []byte("proxy-providers:\n  dynamic:\n    type: file\n    path: ../outside.yaml\n")
 	if refused := engine.Reload(1, 1, uncheckable); refused.Applied || refused.State != "running" || refused.Code != "PROFILE_RESOURCE_DEFERRED" {
 		t.Fatalf("uncheckable input was applied: %+v", refused)
 	}

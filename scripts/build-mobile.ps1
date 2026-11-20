@@ -163,7 +163,7 @@ $exports=@('cb_abi_version_v1','cb_core_identity_v1','cb_validate_v1','cb_free_v
   'cb_protection_register_v1','cb_protection_unregister_v1','cb_protection_probe_v1','cb_protection_probe_observation_v1',
   'cb_vpn_start_v1','cb_proxy_start_v1','cb_vpn_stop_v1','cb_vpn_query_v1','cb_run_traffic_v1','cb_run_reload_v1','cb_run_mode_v1',
   'cb_subscription_fetch_v1','cb_subscription_fetch_with_consent_v1','cb_subscription_cancel_v1','cb_profile_prepare_v1','cb_age_open_v1','cb_age_key_v1',
-  'cb_network_contract_version_v1','cb_network_submit_v1','cb_rule_resources_v1')
+  'cb_network_contract_version_v1','cb_network_submit_v1','cb_rule_resources_v1','cb_proxy_resources_v1')
 foreach ($symbol in $exports) {
   if (!($symbols -match ('\bT '+$symbol+'$'))) { throw "Core library does not export $symbol" }
 }
