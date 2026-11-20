@@ -34,6 +34,11 @@ int32_t cb_run_traffic_v1(uint64_t generation, uint8_t **output, uint32_t *outpu
 // it and reports cleanup. The caller releases the receipt with cb_free_v1.
 int32_t cb_run_reload_v1(uint64_t generation, uint64_t expected_profile_revision,
     uint8_t *configuration, uint32_t configuration_size, uint8_t **output, uint32_t *output_size);
+// Select a temporary mode for the running generation, or read the actual mode.
+// Selection 0 reads, 1 selects rule, 2 selects global, and 3 selects direct.
+// The receipt records the mode and whether this run has a temporary override.
+int32_t cb_run_mode_v1(uint64_t generation, uint32_t selection,
+    uint8_t **output, uint32_t *output_size);
 
 #ifdef __cplusplus
 }

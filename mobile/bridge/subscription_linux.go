@@ -23,6 +23,17 @@ type subscriptionReceipt struct {
 
 //export cb_subscription_fetch_v1
 func cb_subscription_fetch_v1(generation, requestID C.uint64_t, url *C.uint8_t, urlSize, maxBytes C.uint32_t, metadata **C.uint8_t, metadataSize *C.uint32_t, body **C.uint8_t, bodySize *C.uint32_t) C.int32_t {
+	return fetchSubscription(generation, requestID, url, urlSize, maxBytes, nil, 0, metadata, metadataSize, body, bodySize)
+}
+
+//export cb_subscription_fetch_with_consent_v1
+func cb_subscription_fetch_with_consent_v1(generation, requestID C.uint64_t, url *C.uint8_t, urlSize, maxBytes C.uint32_t,
+	consentJSON *C.uint8_t, consentSize C.uint32_t, metadata **C.uint8_t, metadataSize *C.uint32_t, body **C.uint8_t, bodySize *C.uint32_t) C.int32_t {
+	return fetchSubscription(generation, requestID, url, urlSize, maxBytes, consentJSON, consentSize, metadata, metadataSize, body, bodySize)
+}
+
+func fetchSubscription(generation, requestID C.uint64_t, url *C.uint8_t, urlSize, maxBytes C.uint32_t,
+	consentJSON *C.uint8_t, consentSize C.uint32_t, metadata **C.uint8_t, metadataSize *C.uint32_t, body **C.uint8_t, bodySize *C.uint32_t) C.int32_t {
 	if metadata == nil || metadataSize == nil || body == nil || bodySize == nil {
 		return 1
 	}
@@ -32,8 +43,18 @@ func cb_subscription_fetch_v1(generation, requestID C.uint64_t, url *C.uint8_t, 
 		receipt.Result = subscription.Result{Code: "HTTP_REQUEST_INVALID", Route: "none"}
 		return writeReceipt(receipt, metadata, metadataSize)
 	}
+	var consent *subscription.DowngradeConsent
+	if consentSize != 0 {
+		consent = new(subscription.DowngradeConsent)
+		if consentJSON == nil || consentSize > 131072 || !decodeRunOptions(C.GoBytes(unsafe.Pointer(consentJSON), C.int(consentSize)), consent) ||
+			consent.From == "" || len(consent.From) > subscription.MaxTransitionBytes ||
+			consent.Target == "" || len(consent.Target) > subscription.MaxTransitionBytes {
+			receipt.Result = subscription.Result{Code: "HTTP_REQUEST_INVALID", Route: "none"}
+			return writeReceipt(receipt, metadata, metadataSize)
+		}
+	}
 	rawURL := string(C.GoBytes(unsafe.Pointer(url), C.int(urlSize)))
-	receipt.Result = mobileVpn.Fetch(context.Background(), receipt.Generation, receipt.RequestID, rawURL, int64(maxBytes))
+	receipt.Result = mobileVpn.FetchWithConsent(context.Background(), receipt.Generation, receipt.RequestID, rawURL, int64(maxBytes), consent)
 	if status := writeReceipt(receipt, metadata, metadataSize); status != 0 {
 		return status
 	}

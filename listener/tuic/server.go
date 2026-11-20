@@ -2,6 +2,7 @@ package tuic
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"time"
@@ -33,7 +34,7 @@ type Listener struct {
 	servers      []*tuic.Server
 }
 
-func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
+func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-TUIC"),
@@ -174,6 +175,11 @@ func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additi
 	}
 
 	sl := &Listener{false, config, nil, nil}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
 
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr := addr

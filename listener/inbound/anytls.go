@@ -31,7 +31,7 @@ func (o AnyTLSOption) Equal(config C.InboundConfig) bool {
 type AnyTLS struct {
 	*Base
 	config *AnyTLSOption
-	l      C.MultiAddrListener
+	l      *anytls.Listener
 	vs     LC.AnyTLSServer
 }
 

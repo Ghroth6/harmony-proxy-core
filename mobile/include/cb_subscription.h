@@ -16,6 +16,14 @@ int32_t cb_subscription_fetch_v1(uint64_t generation, uint64_t request_id,
     uint8_t *url, uint32_t url_size, uint32_t max_bytes,
     uint8_t **metadata, uint32_t *metadata_size, uint8_t **body, uint32_t *body_size);
 
+// Optional consent JSON holds exact "from" (HTTPS) and "target" (HTTP) URLs
+// for one transition. Zero bytes grant no permission. A blocked HTTP hop
+// returns redirectFrom and redirectUrl before opening its connection.
+int32_t cb_subscription_fetch_with_consent_v1(uint64_t generation, uint64_t request_id,
+    uint8_t *url, uint32_t url_size, uint32_t max_bytes,
+    uint8_t *consent_json, uint32_t consent_size,
+    uint8_t **metadata, uint32_t *metadata_size, uint8_t **body, uint32_t *body_size);
+
 // Cancel transport status: 0 cancellation requested, 1 invalid identifiers,
 // 2 inactive request. The associated fetch returns its final settlement.
 int32_t cb_subscription_cancel_v1(uint64_t generation, uint64_t request_id);

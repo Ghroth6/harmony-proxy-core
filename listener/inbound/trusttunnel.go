@@ -30,7 +30,7 @@ func (o TrustTunnelOption) Equal(config C.InboundConfig) bool {
 type TrustTunnel struct {
 	*Base
 	config *TrustTunnelOption
-	l      C.MultiAddrListener
+	l      *trusttunnel.Listener
 	vs     LC.TrustTunnelServer
 }
 

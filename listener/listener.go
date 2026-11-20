@@ -1,7 +1,9 @@
 package listener
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -626,22 +628,50 @@ func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
 }
 
 func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C.Tunnel, dropOld bool) {
+	_ = patchInboundListeners(newListenerMap, tunnel, dropOld, false)
+}
+
+// PatchBoundInboundListeners applies the ordinary mobile named listeners.
+// It registers an entry only after a real bind and returns cleanup failures.
+func PatchBoundInboundListeners(listeners map[string]C.InboundListener, tunnel C.Tunnel) error {
+	return patchInboundListeners(listeners, tunnel, true, true)
+}
+
+func patchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C.Tunnel, dropOld, requireBound bool) error {
 	inboundMux.Lock()
 	defer inboundMux.Unlock()
 
+	var cleanupErr error
 	for name, newListener := range newListenerMap {
 		if oldListener, ok := inboundListeners[name]; ok {
-			if !oldListener.Config().Equal(newListener.Config()) {
-				_ = oldListener.Close()
-			} else {
+			if oldListener.Config().Equal(newListener.Config()) {
 				continue
 			}
-		}
-		if err := newListener.Listen(tunnel); err != nil {
-			log.Errorln("Listener %s listen err: %s", name, err.Error())
-			if err := newListener.Close(); err != nil {
-				log.Errorln("Listener %s partial close err: %s", name, err.Error())
+			err := oldListener.Close()
+			if requireBound {
+				cleanupErr = errors.Join(cleanupErr, err)
+				delete(inboundListeners, name)
+				if err != nil {
+					log.Errorln("Listener %s close err: %s", name, err.Error())
+					continue
+				}
 			}
+		}
+		var err error
+		if requireBound {
+			var releaseErr error
+			err, releaseErr = listenWithBoundSockets(newListener, tunnel)
+			cleanupErr = errors.Join(cleanupErr, releaseErr)
+			if releaseErr != nil {
+				log.Errorln("Listener %s partial close err: %s", name, releaseErr.Error())
+			}
+		} else if err = newListener.Listen(tunnel); err != nil {
+			if releaseErr := newListener.Close(); releaseErr != nil {
+				log.Errorln("Listener %s partial close err: %s", name, releaseErr.Error())
+			}
+		}
+		if err != nil {
+			log.Errorln("Listener %s listen err: %s", name, err.Error())
 			continue
 		}
 		inboundListeners[name] = newListener
@@ -650,11 +680,46 @@ func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C
 	if dropOld {
 		for name, oldListener := range inboundListeners {
 			if _, ok := newListenerMap[name]; !ok {
-				_ = oldListener.Close()
+				err := oldListener.Close()
+				if requireBound {
+					cleanupErr = errors.Join(cleanupErr, err)
+					if err != nil {
+						log.Errorln("Listener %s close err: %s", name, err.Error())
+					}
+				}
 				delete(inboundListeners, name)
 			}
 		}
 	}
+	return cleanupErr
+}
+
+func listenWithBoundSockets(entry C.InboundListener, tunnel C.Tunnel) (error, error) {
+	capture, ok := entry.(interface{ TrackBindings() func() []io.Closer })
+	if !ok {
+		return errors.New("cannot observe listener bindings"), nil
+	}
+	finish := capture.TrackBindings()
+	bindErr := entry.Listen(tunnel)
+	sockets := finish()
+	if bindErr == nil && len(sockets) > 0 {
+		return nil, nil
+	}
+	if bindErr == nil {
+		bindErr = errors.New("no listener socket opened")
+	}
+	var releaseErr error
+	if len(sockets) > 0 && entry.Address() != "" {
+		releaseErr = entry.Close()
+	}
+	// An upstream constructor can fail before handing its partial sockets to
+	// the named listener. Close those raw Go owners even when Close had none.
+	for _, socket := range sockets {
+		if err := socket.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			releaseErr = errors.Join(releaseErr, err)
+		}
+	}
+	return bindErr, releaseErr
 }
 
 // InboundListenersReady checks what was actually registered after binding.

@@ -87,11 +87,11 @@ func ApplyConfig(cfg *config.Config, force bool) {
 
 // ApplyConfigSuspended prepares the configuration and its enabled listeners.
 // External ingress stays suspended until the caller confirms its resources.
-func ApplyConfigSuspended(cfg *config.Config, force bool) {
-	applyConfig(cfg, force, false)
+func ApplyConfigSuspended(cfg *config.Config, force bool) error {
+	return applyConfig(cfg, force, false)
 }
 
-func applyConfig(cfg *config.Config, force, activate bool) {
+func applyConfig(cfg *config.Config, force, activate bool) error {
 	mux.Lock()
 	defer mux.Unlock()
 	log.SetLevel(cfg.General.LogLevel)
@@ -114,7 +114,13 @@ func applyConfig(cfg *config.Config, force, activate bool) {
 	updateGeneral(cfg.General, true)
 	updateDNS(cfg.DNS, cfg.General.IPv6)
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
-	updateListeners(cfg.General, cfg.Listeners, force)
+	var listenerCleanup error
+	if activate {
+		listener.PatchInboundListeners(cfg.Listeners, tunnel.Tunnel, true)
+	} else {
+		listenerCleanup = listener.PatchBoundInboundListeners(cfg.Listeners, tunnel.Tunnel)
+	}
+	updateListeners(cfg.General, force)
 	updateTun(cfg.General) // tun should not care "force"
 	updateIPTables(cfg)
 	updateTunnels(cfg.Tunnels)
@@ -134,6 +140,7 @@ func applyConfig(cfg *config.Config, force, activate bool) {
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
+	return listenerCleanup
 }
 
 func initInnerTcp() {
@@ -197,8 +204,7 @@ func GetGeneral() *config.General {
 	return general
 }
 
-func updateListeners(general *config.General, listeners map[string]C.InboundListener, force bool) {
-	listener.PatchInboundListeners(listeners, tunnel.Tunnel, true)
+func updateListeners(general *config.General, force bool) {
 	if !force {
 		return
 	}

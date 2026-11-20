@@ -16,8 +16,14 @@ import (
 	"github.com/metacubex/tls"
 )
 
-const MaxBodyBytes = 1<<31 - 1 // signed byte length used across the app/core boundary
-const MaxRequestID = 1<<53 - 1 // exactly representable by the app's number type
+const MaxBodyBytes = 1<<31 - 1   // signed byte length used across the app/core boundary
+const MaxRequestID = 1<<53 - 1   // exactly representable by the app's number type
+const MaxTransitionBytes = 40959 // application IPC URL bound
+
+type DowngradeConsent struct {
+	From   string `json:"from"`
+	Target string `json:"target"`
+}
 
 type Result struct {
 	Code           string `json:"code"`
@@ -26,6 +32,8 @@ type Result struct {
 	UserInfo       string `json:"userInfo"`
 	UpdateInterval string `json:"updateInterval"`
 	RedirectURL    string `json:"redirectUrl"`
+	RedirectFrom   string `json:"redirectFrom"`
+	DowngradeUsed  bool   `json:"downgradeUsed"`
 	Body           []byte `json:"-"`
 }
 
@@ -35,7 +43,13 @@ var (
 	errRedirectURL   = errors.New("unsupported HTTP redirect target")
 )
 
-func Fetch(ctx context.Context, rawURL string, maxBytes int64) (result Result) {
+func Fetch(ctx context.Context, rawURL string, maxBytes int64) Result {
+	return FetchWithConsent(ctx, rawURL, maxBytes, nil)
+}
+
+// FetchWithConsent can authorize one exact HTTP transition. A changed secure
+// or cleartext URL gets a fresh challenge before its request leaves the client.
+func FetchWithConsent(ctx context.Context, rawURL string, maxBytes int64, consent *DowngradeConsent) (result Result) {
 	result.Route = "none"
 	if maxBytes <= 0 || maxBytes > MaxBodyBytes {
 		result.Code = "HTTP_BODY_LIMIT"
@@ -55,14 +69,22 @@ func Fetch(ctx context.Context, rawURL string, maxBytes int64) (result Result) {
 		if !validHTTPURL(next.URL) {
 			return errRedirectURL
 		}
-		if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && strings.EqualFold(next.URL.Scheme, "http") {
-			publicURL := *next.URL
-			publicURL.User = nil
-			result.RedirectURL = publicURL.String()
-			return errDowngrade
-		}
 		if len(via) >= 10 {
 			return errRedirectLimit
+		}
+		prior := via[len(via)-1].URL
+		if strings.EqualFold(prior.Scheme, "https") && strings.EqualFold(next.URL.Scheme, "http") {
+			from := endpoint(prior)
+			target := endpoint(next.URL)
+			if from == "" || target == "" {
+				return errRedirectURL
+			}
+			if consent != nil && !result.DowngradeUsed && consent.From == from && consent.Target == target {
+				result.DowngradeUsed = true
+				return nil
+			}
+			result.RedirectFrom, result.RedirectURL = from, target
+			return errDowngrade
 		}
 		return nil
 	}, func(inner bool) {
@@ -116,8 +138,24 @@ func Fetch(ctx context.Context, rawURL string, maxBytes int64) (result Result) {
 		return result
 	}
 	result.Body = body
-	result.UserInfo = response.Header.Get("subscription-userinfo")
+	if values := response.Header.Values("subscription-userinfo"); len(values) == 1 && len(values[0]) <= 4096 {
+		result.UserInfo = values[0]
+	}
 	result.UpdateInterval = response.Header.Get("profile-update-interval")
+	return result
+}
+
+func endpoint(input *url.URL) string {
+	if input.User != nil {
+		return ""
+	}
+	value := *input
+	value.Fragment, value.RawFragment = "", ""
+	value.Scheme = strings.ToLower(value.Scheme)
+	result := value.String()
+	if len(result) > MaxTransitionBytes {
+		return ""
+	}
 	return result
 }
 

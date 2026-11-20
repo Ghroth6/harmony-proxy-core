@@ -47,7 +47,7 @@ func (o TrojanOption) Equal(config C.InboundConfig) bool {
 type Trojan struct {
 	*Base
 	config *TrojanOption
-	l      C.MultiAddrListener
+	l      *trojan.Listener
 	vs     LC.TrojanServer
 }
 
