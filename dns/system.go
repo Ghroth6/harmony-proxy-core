@@ -2,11 +2,14 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/component/platformnetwork"
 	"github.com/metacubex/mihomo/component/resolver"
 
 	D "github.com/miekg/dns"
@@ -23,15 +26,52 @@ type systemDnsClient struct {
 }
 
 type systemClient struct {
-	mu         sync.Mutex
-	dnsClients map[string]*systemDnsClient
-	lastFlush  time.Time
-	defaultNS  []dnsClient
+	mu                 sync.Mutex
+	dnsClients         map[string]*systemDnsClient
+	lastFlush          time.Time
+	defaultNS          []dnsClient
+	platformGeneration uint64
+	platformClients    []dnsClient
+}
+
+var ErrNoSystemDNS = errors.New("platform network has no system DNS")
+
+func (c *systemClient) getDnsClients() ([]dnsClient, error) {
+	generation, online, endpoints, managed := platformnetwork.DNS()
+	if !managed {
+		return c.getNativeDnsClients()
+	}
+	if !online || len(endpoints) == 0 {
+		return nil, ErrNoSystemDNS
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.platformGeneration != generation {
+		nameservers := make([]NameServer, 0, len(endpoints))
+		for _, endpoint := range endpoints {
+			nameservers = append(nameservers, NameServer{Addr: endpoint, Net: "udp"})
+		}
+		c.platformClients = transform(nameservers, nil)
+		c.platformGeneration = generation
+	}
+	clients := make([]dnsClient, 0, len(c.platformClients))
+	for i, client := range c.platformClients {
+		endpoint := endpoints[i]
+		host := netip.MustParseAddrPort(endpoint).Addr().String()
+		if !resolver.IsSystemDnsBlacklisted(host, endpoint) {
+			clients = append(clients, client)
+		}
+	}
+	if len(clients) == 0 {
+		return nil, ErrNoSystemDNS
+	}
+	return clients, nil
 }
 
 func (c *systemClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
 	dnsClients, err := c.getDnsClients()
-	if len(dnsClients) == 0 && len(c.defaultNS) > 0 {
+	_, managed := platformnetwork.Generation()
+	if len(dnsClients) == 0 && len(c.defaultNS) > 0 && !managed {
 		dnsClients = c.defaultNS
 		err = nil
 	}
@@ -46,7 +86,8 @@ func (c *systemClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Ms
 func (c *systemClient) Address() string {
 	dnsClients, _ := c.getDnsClients()
 	isDefault := ""
-	if len(dnsClients) == 0 && len(c.defaultNS) > 0 {
+	_, managed := platformnetwork.Generation()
+	if len(dnsClients) == 0 && len(c.defaultNS) > 0 && !managed {
 		dnsClients = c.defaultNS
 		isDefault = "[defaultNS]"
 	}

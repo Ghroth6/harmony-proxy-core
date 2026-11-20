@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/mobile/network"
 	"github.com/metacubex/mihomo/mobile/profile"
 	"github.com/metacubex/mihomo/mobile/protection"
 	"github.com/metacubex/mihomo/mobile/vpntun"
@@ -31,7 +32,7 @@ func TestVpnNeedsProtectionAndReleasesItsRealListener(t *testing.T) {
 	address, blocker := mixedPortFixture(t)
 	defer blocker.Close()
 	configuration := []byte(fmt.Sprintf("mode: rule\nport: %d\nrules:\n  - MATCH,DIRECT\n", address.Port))
-	options := vpntun.Options{MTU: 1500, Addresses: []string{"198.18.0.1/24"}, Home: home}
+	options := vpntun.Options{MTU: 1500, Addresses: []string{"198.18.0.1/24"}, Home: home, NetworkGeneration: 1}
 	noProtection := &packetDevice{}
 	if attempt := engine.Start(1, noProtection, configuration, options); attempt.State != "stopped" || attempt.Code != "VPN_PROTECTION_UNAVAILABLE" || noProtection.closed.Load() != 1 {
 		t.Fatalf("unprotected start failed open or retained the device: %+v", attempt)
@@ -43,9 +44,16 @@ func TestVpnNeedsProtectionAndReleasesItsRealListener(t *testing.T) {
 		}
 	}
 	authorize(2)
+	absentNetwork := &packetDevice{}
+	if attempt := engine.Start(2, absentNetwork, configuration, options); attempt.State != "stopped" ||
+		attempt.Code != "NETWORK_GENERATION_MISMATCH" || absentNetwork.closed.Load() != 1 {
+		t.Fatalf("start admitted a missing network generation: %+v", attempt)
+	}
+	publishTestNetwork(t, 1)
+	authorize(3)
 	partial := &packetDevice{}
 	withMixed := []byte(fmt.Sprintf("mode: rule\nmixed-port: %d\nrules:\n  - MATCH,DIRECT\n", address.Port))
-	if attempt := engine.Start(2, partial, withMixed, options); attempt.State != "stopped" || attempt.Code != "VPN_LISTENER_NOT_READY" || partial.closed.Load() != 1 {
+	if attempt := engine.Start(3, partial, withMixed, options); attempt.State != "stopped" || attempt.Code != "VPN_LISTENER_NOT_READY" || partial.closed.Load() != 1 {
 		t.Fatalf("partial binding overstated readiness or retained the TUN: %+v", attempt)
 	}
 	if rebound, err := net.ListenTCP("tcp4", address); err != nil {
@@ -56,7 +64,7 @@ func TestVpnNeedsProtectionAndReleasesItsRealListener(t *testing.T) {
 	if err := blocker.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, generation := range []uint64{3, 4} {
+	for _, generation := range []uint64{4, 5} {
 		authorize(generation)
 		device := &packetDevice{}
 		if started := engine.Start(generation, device, configuration, options); started.State != "running" || started.Code != "" {
@@ -69,6 +77,9 @@ func TestVpnNeedsProtectionAndReleasesItsRealListener(t *testing.T) {
 		}
 		if queried := engine.Query(generation); queried.State != "running" {
 			t.Fatalf("query: %+v", queried)
+		}
+		if receipt := network.Submit("busy", testNetworkBytes(2)); receipt.Category != "busy" || receipt.Code != "NETWORK_RUNTIME_BUSY" {
+			t.Fatalf("running VPN released its network lease: %+v", receipt)
 		}
 		blocked := profile.Prepare("active", configuration, home)
 		if blocked.State != "deferred" || blocked.Code != "PROFILE_PROCESS_DEFERRED" {
@@ -88,6 +99,7 @@ func TestVpnNeedsProtectionAndReleasesItsRealListener(t *testing.T) {
 			_ = rebound.Close()
 		}
 	}
+	publishTestNetwork(t, 2)
 }
 
 func TestRunningSubscriptionFetchStopsWithItsGeneration(t *testing.T) {
@@ -116,7 +128,8 @@ func TestRunningSubscriptionFetchStopsWithItsGeneration(t *testing.T) {
 	if status := gate.Register(1, func(_, _ uint64, _ uintptr) int32 { return protection.Success }); status != protection.Success {
 		t.Fatalf("register: %d", status)
 	}
-	options := vpntun.Options{MTU: 1500, Addresses: []string{"198.18.0.1/24"}, Home: home}
+	publishTestNetwork(t, 1)
+	options := vpntun.Options{MTU: 1500, Addresses: []string{"198.18.0.1/24"}, Home: home, NetworkGeneration: 1}
 	if run := engine.Start(1, &packetDevice{}, []byte("mode: rule\nrules:\n  - MATCH,DIRECT\n"), options); run.State != "running" {
 		t.Fatalf("start: %+v", run)
 	}
@@ -143,6 +156,17 @@ func TestRunningSubscriptionFetchStopsWithItsGeneration(t *testing.T) {
 	if engine.CancelFetch(1, 2) {
 		t.Fatal("stopped generation retained its completed request")
 	}
+}
+
+func publishTestNetwork(t *testing.T, generation uint64) {
+	t.Helper()
+	if receipt := network.Submit("network", testNetworkBytes(generation)); receipt.Category != "published" || receipt.Generation != generation {
+		t.Fatalf("publish loopback observation: %+v", receipt)
+	}
+}
+
+func testNetworkBytes(generation uint64) []byte {
+	return []byte(fmt.Sprintf(`{"schemaVersion":1,"generation":%d,"networkId":73,"vpn":false,"online":true,"dns":[],"interfaces":[{"name":"fixture","mtu":1500,"up":true,"addresses":["127.0.0.1/8"],"routes":[]}]}`, generation))
 }
 
 func vpnTestHome(t *testing.T) string {

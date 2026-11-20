@@ -24,6 +24,12 @@ The core binds its process home to an app-private directory. It applies ordinary
 
 The runtime snapshot contains the generation, a state and a stable error code. `running` owns the TUN and accepted configuration. `failed` indicates transport I/O failed while ownership is still active. Request stop to release it. `stopped` reports core cleanup completion, while `cleanup-failed` preserves unresolved cleanup. The application separately observes platform destruction. `absent` means this core has no result for the requested generation. Stop rejects fresh inbound work before joining TUN I/O and admitted forwarding callbacks. System DNS updates, reload, and protocol-specific worker retirement have separate validation coverage.
 
+## Initial platform network
+
+The [network snapshot ABI](include/cb_network.h) accepts a complete non-VPN observation with a monotonic generation, underlying network ID, interface details and DNS endpoints. VPN startup takes a lease on the exact observed online generation. Snapshot replacement returns busy while the run holds that lease, including when cleanup is unresolved. Live network changes have a separate lifecycle contract.
+
+On OHOS the system resolver uses the accepted DNS endpoints. A missing, offline or empty DNS observation fails system resolution without sending to native or implicit public resolvers. An online snapshot with no DNS can still admit IP-literal routes. Cache entries and pending answers belong to their observed network generation. Configured DNS policy remains an independent input.
+
 ## Subscription download
 
 The [subscription download ABI](include/cb_subscription.h) borrows the running generation's existing Mihomo HTTP path. A synchronous error before the internal pipe is delivered permits the existing direct dial. Subsequent proxy, rule or TLS failures return to the caller on the same route. The receipt reports which transport accepted each hop. `none` means neither transport received the request.

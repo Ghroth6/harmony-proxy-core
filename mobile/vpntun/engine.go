@@ -13,6 +13,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/listener"
+	"github.com/metacubex/mihomo/mobile/network"
 	"github.com/metacubex/mihomo/mobile/profile"
 	"github.com/metacubex/mihomo/mobile/protection"
 	"github.com/metacubex/mihomo/tunnel"
@@ -28,14 +29,15 @@ type Snapshot struct {
 // Engine serializes ownership of the process-wide Mihomo configuration and TUN.
 // Use one Engine per library process.
 type Engine struct {
-	mu        sync.Mutex
-	protected *protection.Gate
-	home      string
-	last      Snapshot
-	transport *Transport
-	applied   bool
-	closeErr  error
-	requests  subscriptionRequests
+	mu           sync.Mutex
+	protected    *protection.Gate
+	home         string
+	last         Snapshot
+	transport    *Transport
+	applied      bool
+	closeErr     error
+	requests     subscriptionRequests
+	networkLease *network.Lease
 }
 
 func NewEngine(gate *protection.Gate) *Engine {
@@ -66,6 +68,11 @@ func (e *Engine) Start(generation uint64, device PacketDevice, input []byte, opt
 	if !e.protected.Ready(generation) {
 		return e.failStart(device, "VPN_PROTECTION_UNAVAILABLE")
 	}
+	lease, code := network.Acquire(options.NetworkGeneration)
+	if code != "" {
+		return e.failStart(device, code)
+	}
+	e.networkLease = lease
 	raw, err := profile.DecodeRuntime(input)
 	if errors.Is(err, profile.ErrTransparentListener) {
 		return e.failStart(device, "VPN_TRANSPARENT_LISTENER_UNSUPPORTED")
@@ -189,6 +196,10 @@ func (e *Engine) stopLocked(code string) Snapshot {
 		e.last.State, e.last.Code = "cleanup-failed", "VPN_RELEASE_FAILED"
 	} else if protectionResult != protection.Success && protectionResult != protection.Inactive {
 		e.last.State, e.last.Code = "cleanup-failed", "VPN_PROTECTION_RELEASE_PENDING"
+	}
+	if e.last.State == "stopped" && e.networkLease != nil {
+		e.networkLease.Release()
+		e.networkLease = nil
 	}
 	return e.last
 }

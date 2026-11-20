@@ -24,10 +24,11 @@ import (
 )
 
 type Options struct {
-	MTU       int      `json:"mtu"`
-	Addresses []string `json:"addresses"`
-	DNSHijack bool     `json:"dnsHijack"`
-	Home      string   `json:"home"`
+	MTU               int      `json:"mtu"`
+	Addresses         []string `json:"addresses"`
+	DNSHijack         bool     `json:"dnsHijack"`
+	Home              string   `json:"home"`
+	NetworkGeneration uint64   `json:"networkGeneration"`
 }
 
 // PacketDevice owns the duplicated descriptor and its wake resources. Read and
