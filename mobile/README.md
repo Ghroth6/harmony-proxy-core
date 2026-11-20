@@ -1,0 +1,9 @@
+# Clashoh core library
+
+The mobile library builds from fixed [Mihomo 3f27ef39](https://github.com/MetaCubeX/mihomo/commit/3f27ef39f8c96bbfbc8b0b9bb10f5c9ef60149d8) for the [clashoh application](https://github.com/Ghroth6/clashbox-meta). The first slice exposes build identity and the existing Mihomo format check. A successful decode reports incomplete validation. Effective configuration preparation, platform callbacks and runtime control have separate contracts.
+
+The C ABI exports `cb_abi_version_v1`, `cb_core_identity_v1`, `cb_validate_v1` and `cb_free_v1`. Identity and validation accept output pointers and return a status and an allocated UTF-8 JSON buffer. The caller releases the buffer with `cb_free_v1`. Build identity includes `version` from Mihomo, the actual core build commit, the fixed upstream commit, the name and the ABI version. The build stamps a version label based on the fixed upstream alpha revision. The format receipt preserves its existing identity fields and validation limits.
+
+On Windows, use `scripts/build-mobile.ps1` with the verified OHOS Go binary and its build receipt, the installed Native SDK, and a module cache seeded from the fixed dependencies. The script produces `libcb_validation.so` and a sibling `build-inputs.json`. Its default target is `arm64-v8a`. Pass `-RunRoot` to keep evidence outside the checkout and `-BuildCache` to use a separate compiler cache. The module graph, ELF, exported symbols and toolchain identity are saved with the library.
+
+The first slice uses the fixed source tree's empty CA asset and bundles no Geo files. The receipt records the exact asset hash and size. Android release CA refresh, TLS trust in actual network use and device loading each require their corresponding evidence. The build selects the upstream `no_fake_tcp` stub for the confirmed OHOS limit.
