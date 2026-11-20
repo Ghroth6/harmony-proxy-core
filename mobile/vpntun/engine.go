@@ -56,6 +56,7 @@ type Engine struct {
 	requests        subscriptionRequests
 	networkLease    *network.Lease
 	profileRevision uint64
+	sessionMode     *tunnel.TunnelMode
 	// One activation fence survives for the run so Stop can reject any later
 	// replacement even while it waits for the engine mutex.
 	startup atomic.Pointer[startup]
@@ -102,6 +103,7 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	}
 	e.last = Snapshot{Generation: generation, State: "stopped"}
 	e.profileRevision = 0
+	e.sessionMode = nil
 	attempt := &startup{generation: generation}
 	e.startup.Store(attempt)
 	vpn := device != nil
@@ -240,6 +242,7 @@ func (e *Engine) Stop(generation uint64) Snapshot {
 }
 
 func (e *Engine) stopLocked(code string) Snapshot {
+	e.sessionMode = nil
 	if attempt := e.startup.Load(); attempt != nil {
 		attempt.state.Store(startCancelled)
 	}

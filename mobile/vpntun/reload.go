@@ -84,6 +84,9 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	if !attempt.state.CompareAndSwap(startPending, startCommitted) {
 		return stop("RUN_RELOAD_CANCELLED")
 	}
+	if e.sessionMode != nil {
+		tunnel.SetMode(*e.sessionMode)
+	}
 	tunnel.OnRunning()
 	e.profileRevision++
 	return ReloadReceipt{Snapshot: e.last, ProfileRevision: e.profileRevision, Applied: true}
