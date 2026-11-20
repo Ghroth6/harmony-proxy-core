@@ -123,7 +123,11 @@ func (c *Client) getIdleSession() (idle *Session) {
 }
 
 func (c *Client) createSession(ctx context.Context) (*Session, error) {
-	underlying, err := c.dialOut(ctx)
+	dialContext, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(c.die, cancel)
+	defer stop()
+	underlying, err := c.dialOut(dialContext)
 	if err != nil {
 		return nil, err
 	}
@@ -143,6 +147,11 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 	}
 
 	c.sessionsLock.Lock()
+	if c.die.Err() != nil {
+		c.sessionsLock.Unlock()
+		_ = underlying.Close()
+		return nil, net.ErrClosed
+	}
 	c.sessions[session.seq] = session
 	c.sessionsLock.Unlock()
 

@@ -65,6 +65,9 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	}
 	parsed, err := config.ParseRawConfig(raw)
 	if err != nil {
+		if errors.Is(err, config.ErrProxyRelease) {
+			e.closeErr = errors.Join(e.closeErr, err)
+		}
 		return stop("RUN_RELOAD_PARSE_FAILED")
 	}
 	if attempt.state.Load() != startPending {
@@ -72,10 +75,6 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 		return stop("RUN_RELOAD_CANCELLED")
 	}
 	parsed.Profile.StoreSelected = false
-	if err := e.retireLocalHealthChecks(); err != nil {
-		e.closeErr = errors.Join(e.closeErr, err, profile.ReleaseParsed(parsed))
-		return stop("VPN_RELEASE_FAILED")
-	}
 	e.nodeGraph = &runNodes{configurationID: e.nodeGraph.configurationID, config: parsed}
 	if err := executor.ApplyConfigSuspended(parsed, true); err != nil {
 		e.closeErr = errors.Join(e.closeErr, err)

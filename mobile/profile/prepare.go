@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -93,6 +92,9 @@ func Prepare(operationID string, input []byte, preparationRoot string) (receipt 
 	parsed, err := config.ParseRawConfig(raw)
 	if err != nil {
 		receipt.State, receipt.Code = "invalid", "PROFILE_PARSE_INVALID"
+		if errors.Is(err, config.ErrProxyRelease) {
+			receipt.State, receipt.Code = "failure", "PROFILE_CLEANUP_FAILED"
+		}
 		return receipt
 	}
 	if ReleaseParsed(parsed) != nil {
@@ -105,14 +107,5 @@ func Prepare(operationID string, input []byte, preparationRoot string) (receipt 
 
 // ReleaseParsed releases a parsed candidate that has not been applied.
 func ReleaseParsed(parsed *config.Config) error {
-	var err error
-	for _, provider := range parsed.Providers {
-		if closer, ok := provider.(io.Closer); ok {
-			err = errors.Join(err, closer.Close())
-		}
-	}
-	for _, proxy := range parsed.Proxies {
-		err = errors.Join(err, proxy.Close())
-	}
-	return err
+	return config.ReleaseProxyState(parsed.Proxies, parsed.Providers)
 }

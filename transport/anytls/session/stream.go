@@ -62,7 +62,11 @@ func (s *Stream) Write(b []byte) (n int, err error) {
 
 // Close implements net.Conn
 func (s *Stream) Close() error {
-	return s.closeWithError(io.ErrClosedPipe)
+	err := s.closeWithError(io.ErrClosedPipe)
+	if err == io.ErrClosedPipe || err == net.ErrClosed {
+		return nil
+	}
+	return err
 }
 
 // closeLocally only closes Stream and don't notify remote peer

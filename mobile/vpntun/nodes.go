@@ -5,9 +5,7 @@ package vpntun
 import (
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"sort"
 	"strings"
 
@@ -126,20 +124,6 @@ func (e *Engine) restoreNodePreferences() map[string]string {
 		return saved
 	}
 	return nil
-}
-
-// Stop the health-check contexts owned by the outgoing static group graph.
-// The connected data paths and externally managed providers have separate lifetimes.
-func (e *Engine) retireLocalHealthChecks() error {
-	var result error
-	if e.nodeGraph != nil {
-		for _, source := range e.nodeGraph.config.Providers {
-			if closer, ok := source.(io.Closer); ok && source.VehicleType() == P.Compatible {
-				result = errors.Join(result, closer.Close())
-			}
-		}
-	}
-	return result
 }
 
 func (e *Engine) pruneNodePreferences(pruned map[string]string) {

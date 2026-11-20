@@ -228,10 +228,16 @@ func RuleProviders() map[string]P.RuleProvider {
 
 // UpdateProxies handle update proxies
 func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
+	SwapProxies(newProxies, newProviders)
+}
+
+func SwapProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) (map[string]C.Proxy, map[string]P.ProxyProvider) {
 	configMux.Lock()
+	previousProxies, previousProviders := proxies, providers
 	proxies = newProxies
 	providers = newProviders
 	configMux.Unlock()
+	return previousProxies, previousProviders
 }
 
 func UpdateListeners(newListeners map[string]C.InboundListener) {

@@ -5,12 +5,15 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/transport/tuic/types"
 
 	list "github.com/bahlo/generic-list-go"
+	"github.com/metacubex/quic-go"
 )
 
 type PoolClient struct {
@@ -22,12 +25,24 @@ type PoolClient struct {
 	tcpClientsMutex sync.Mutex
 	udpClients      list.List[Client]
 	udpClientsMutex sync.Mutex
+	closed          atomic.Bool
+	closeOnce       sync.Once
+	lifetime        context.Context
+	cancel          context.CancelFunc
 }
 
 func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {
-	conn, err := t.getClient(false).DialContext(ctx, metadata)
+	client := t.getClient(false)
+	if client == nil {
+		return nil, types.ClientClosed
+	}
+	conn, err := client.DialContext(ctx, metadata)
 	if errors.Is(err, TooManyOpenStreams) {
-		conn, err = t.newClient(false).DialContext(ctx, metadata)
+		client = t.newClient(false)
+		if client == nil {
+			return nil, types.ClientClosed
+		}
+		conn, err = client.DialContext(ctx, metadata)
 	}
 	if err != nil {
 		return nil, err
@@ -36,14 +51,56 @@ func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net
 }
 
 func (t *PoolClient) ListenPacket(ctx context.Context, metadata *C.Metadata) (net.PacketConn, error) {
-	pc, err := t.getClient(true).ListenPacket(ctx, metadata)
+	client := t.getClient(true)
+	if client == nil {
+		return nil, types.ClientClosed
+	}
+	pc, err := client.ListenPacket(ctx, metadata)
 	if errors.Is(err, TooManyOpenStreams) {
-		pc, err = t.newClient(true).ListenPacket(ctx, metadata)
+		client = t.newClient(true)
+		if client == nil {
+			return nil, types.ClientClosed
+		}
+		pc, err = client.ListenPacket(ctx, metadata)
 	}
 	if err != nil {
 		return nil, err
 	}
 	return N.NewRefPacketConn(pc, t), nil
+}
+
+// A retired proxy owns these pools, including streams still using a client.
+func (t *PoolClient) Close() error {
+	t.closeOnce.Do(func() {
+		t.closed.Store(true)
+		t.cancel()
+		shutdownClients(&t.tcpClients, &t.tcpClientsMutex)
+		shutdownClients(&t.udpClients, &t.udpClientsMutex)
+	})
+	return nil
+}
+
+func (t *PoolClient) dial(ctx context.Context) (*quic.Conn, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(t.lifetime, cancel)
+	defer stop()
+	return t.dialFn(ctx)
+}
+
+func shutdownClients(clients *list.List[Client], mutex *sync.Mutex) {
+	mutex.Lock()
+	var retired []Client
+	for node := clients.Front(); node != nil; node = node.Next() {
+		if node.Value != nil {
+			retired = append(retired, node.Value)
+		}
+	}
+	*clients = list.List[Client]{}
+	mutex.Unlock()
+	for _, client := range retired {
+		client.Shutdown()
+	}
 }
 
 func (t *PoolClient) newClient(udp bool) (client Client) {
@@ -56,11 +113,14 @@ func (t *PoolClient) newClient(udp bool) (client Client) {
 
 	clientsMutex.Lock()
 	defer clientsMutex.Unlock()
+	if t.closed.Load() {
+		return nil
+	}
 
 	if t.newClientOptionV4 != nil {
-		client = NewClientV4(t.newClientOptionV4, udp, t.dialFn)
+		client = NewClientV4(t.newClientOptionV4, udp, t.dial)
 	} else {
-		client = NewClientV5(t.newClientOptionV5, udp, t.dialFn)
+		client = NewClientV5(t.newClientOptionV5, udp, t.dial)
 	}
 
 	client.SetLastVisited(time.Now())
@@ -70,6 +130,9 @@ func (t *PoolClient) newClient(udp bool) (client Client) {
 }
 
 func (t *PoolClient) getClient(udp bool) Client {
+	if t.closed.Load() {
+		return nil
+	}
 	clients := &t.tcpClients
 	clientsMutex := &t.tcpClientsMutex
 	if udp {
@@ -120,8 +183,11 @@ func (t *PoolClient) getClient(udp bool) Client {
 }
 
 func NewPoolClientV4(clientOption *ClientOptionV4, dialFn DialFunc) *PoolClient {
+	lifetime, cancel := context.WithCancel(context.Background())
 	p := &PoolClient{
-		dialFn: dialFn,
+		dialFn:   dialFn,
+		lifetime: lifetime,
+		cancel:   cancel,
 	}
 	newClientOption := *clientOption
 	p.newClientOptionV4 = &newClientOption
@@ -129,8 +195,11 @@ func NewPoolClientV4(clientOption *ClientOptionV4, dialFn DialFunc) *PoolClient 
 }
 
 func NewPoolClientV5(clientOption *ClientOptionV5, dialFn DialFunc) *PoolClient {
+	lifetime, cancel := context.WithCancel(context.Background())
 	p := &PoolClient{
-		dialFn: dialFn,
+		dialFn:   dialFn,
+		lifetime: lifetime,
+		cancel:   cancel,
 	}
 	newClientOption := *clientOption
 	p.newClientOptionV5 = &newClientOption

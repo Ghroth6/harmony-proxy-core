@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/orderedmap"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
@@ -67,6 +68,57 @@ func ParseDeferral(raw *config.RawConfig) string {
 			if !baseOutboundFields(proxy, "username", "password", "host-key", "host-key-algorithms") {
 				return "PROFILE_ADAPTER_DEFERRED"
 			}
+		case "hysteria":
+			protocol := (outbound.HysteriaOption{Protocol: textField(proxy, "protocol"),
+				ObfsProtocol: textField(proxy, "obfs-protocol")}).EffectiveProtocol()
+			if protocol == "faketcp" {
+				return "PROFILE_HYSTERIA_FAKE_TCP_UNAVAILABLE"
+			}
+			if protocol != outbound.DefaultProtocol || !baseOutboundFields(proxy, "protocol", "obfs-protocol", "up", "down",
+				"up-speed", "down-speed", "auth", "auth-str", "obfs", "sni", "skip-cert-verify", "fingerprint", "alpn") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "hysteria2":
+			if !baseOutboundFields(proxy, "password", "sni", "skip-cert-verify", "fingerprint", "alpn",
+				"obfs", "obfs-password", "up", "down", "udp-mtu") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "tuic":
+			if !baseOutboundFields(proxy, "token", "uuid", "password", "sni", "skip-cert-verify", "fingerprint", "alpn",
+				"congestion-controller", "udp-relay-mode", "udp-over-stream", "udp-over-stream-version") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "shadowquic":
+			if !baseOutboundFields(proxy, "username", "password", "sni", "alpn", "quic-versions", "udp-over-stream") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "anytls":
+			if !baseOutboundFields(proxy, "password", "sni", "skip-cert-verify", "fingerprint", "alpn", "disable-reuse") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "mieru":
+			if !baseOutboundFields(proxy, "username", "password", "transport", "port-range", "multiplexing") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "sudoku":
+			if !baseOutboundFields(proxy, "key", "aead-method", "table-type", "padding-min", "padding-max",
+				"http-mask", "enable-pure-downlink", "multiplex") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "trusttunnel":
+			if !baseOutboundFields(proxy, "username", "password", "sni", "skip-cert-verify", "fingerprint", "alpn", "quic",
+				"congestion-controller", "max-connections", "min-streams", "max-streams") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "gost-relay":
+			if !baseOutboundFields(proxy, "username", "password", "forward", "mux", "tls", "sni", "skip-cert-verify", "fingerprint") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "masque":
+			if textField(proxy, "network") != "h3-l4proxy" ||
+				!baseOutboundFields(proxy, "network", "private-key", "public-key", "sni", "handshake-timeout", "skip-cert-verify") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
 		default:
 			return "PROFILE_ADAPTER_DEFERRED"
 		}
@@ -76,6 +128,16 @@ func ParseDeferral(raw *config.RawConfig) string {
 		case "select", "url-test", "fallback", "load-balance":
 		default:
 			return "PROFILE_ADAPTER_DEFERRED"
+		}
+	}
+	return ""
+}
+
+func textField(proxy map[string]any, name string) string {
+	for field, value := range proxy {
+		if strings.EqualFold(field, name) {
+			text, _ := value.(string)
+			return text
 		}
 	}
 	return ""

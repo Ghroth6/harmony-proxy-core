@@ -161,6 +161,9 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	}
 	configuration, err := config.ParseRawConfig(raw)
 	if err != nil {
+		if errors.Is(err, config.ErrProxyRelease) {
+			e.closeErr = errors.Join(e.closeErr, err)
+		}
 		return e.failStart(device, "VPN_CONFIG_INVALID")
 	}
 	configuration.Profile.StoreSelected = false
@@ -252,7 +255,6 @@ func (e *Engine) Stop(generation uint64) Snapshot {
 
 func (e *Engine) stopLocked(code string) Snapshot {
 	e.sessionMode = nil
-	e.closeErr = errors.Join(e.closeErr, e.retireLocalHealthChecks())
 	e.nodeGraph = nil
 	if attempt := e.startup.Load(); attempt != nil {
 		attempt.state.Store(startCancelled)
