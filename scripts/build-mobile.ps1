@@ -159,7 +159,9 @@ $symbolPath=Join-Path $stage 'core-symbols.txt'
 & $nm --dynamic $library > $symbolPath
 if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect core library dynamic symbols' }
 $symbols=Get-Content -LiteralPath $symbolPath
-$exports=@('cb_abi_version_v1','cb_core_identity_v1','cb_validate_v1','cb_free_v1')
+$exports=@('cb_abi_version_v1','cb_core_identity_v1','cb_validate_v1','cb_free_v1',
+  'cb_protection_register_v1','cb_protection_unregister_v1','cb_protection_probe_v1','cb_protection_probe_observation_v1',
+  'cb_vpn_start_v1','cb_vpn_stop_v1','cb_vpn_query_v1')
 foreach ($symbol in $exports) {
   if (!($symbols -match ('\bT '+$symbol+'$'))) { throw "Core library does not export $symbol" }
 }

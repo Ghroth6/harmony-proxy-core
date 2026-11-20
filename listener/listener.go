@@ -489,6 +489,7 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
 	mixedUDPLister, err = socks.NewUDP(addr, tunnel)
 	if err != nil {
 		mixedListener.Close()
+		mixedListener = nil
 		return
 	}
 
@@ -638,6 +639,9 @@ func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C
 		}
 		if err := newListener.Listen(tunnel); err != nil {
 			log.Errorln("Listener %s listen err: %s", name, err.Error())
+			if err := newListener.Close(); err != nil {
+				log.Errorln("Listener %s partial close err: %s", name, err.Error())
+			}
 			continue
 		}
 		inboundListeners[name] = newListener
@@ -651,6 +655,22 @@ func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C
 			}
 		}
 	}
+}
+
+// InboundListenersReady checks what was actually registered after binding.
+func InboundListenersReady(expected map[string]C.InboundListener) bool {
+	inboundMux.Lock()
+	defer inboundMux.Unlock()
+	if len(expected) != len(inboundListeners) {
+		return false
+	}
+	for name, item := range expected {
+		active, present := inboundListeners[name]
+		if !present || !active.Config().Equal(item.Config()) {
+			return false
+		}
+	}
+	return true
 }
 
 // GetPorts return the ports of proxy servers
