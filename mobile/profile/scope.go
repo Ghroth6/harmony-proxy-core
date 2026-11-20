@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/metacubex/mihomo/common/orderedmap"
@@ -33,13 +34,41 @@ func ParseDeferral(raw *config.RawConfig) string {
 	}
 	for _, proxy := range raw.Proxy {
 		switch proxy["type"] {
-		case "direct", "reject":
+		case "direct", "dns", "reject", "rematch":
 		case "http", "socks5":
 			for field, value := range proxy {
 				// The upstream struct decoder matches field names without case.
 				if strings.EqualFold(field, "tls") && value != false {
 					return "PROFILE_ADAPTER_DEFERRED"
 				}
+			}
+		case "ss":
+			if !baseOutboundFields(proxy, "cipher", "password") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "ssr":
+			if !baseOutboundFields(proxy, "cipher", "password", "obfs", "obfs-param", "protocol", "protocol-param") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "vmess":
+			if !baseOutboundFields(proxy, "uuid", "alterid", "cipher", "tls", "servername", "skip-cert-verify", "alpn", "fingerprint") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "vless":
+			if !baseOutboundFields(proxy, "uuid", "flow", "tls", "servername", "skip-cert-verify", "alpn", "fingerprint") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "trojan":
+			if !baseOutboundFields(proxy, "password", "sni", "skip-cert-verify", "alpn", "fingerprint") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "snell":
+			if !baseOutboundFields(proxy, "psk", "version") || createsSnellPool(proxy) {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "ssh":
+			if !baseOutboundFields(proxy, "username", "password", "host-key", "host-key-algorithms") {
+				return "PROFILE_ADAPTER_DEFERRED"
 			}
 		default:
 			return "PROFILE_ADAPTER_DEFERRED"
@@ -51,6 +80,38 @@ func ParseDeferral(raw *config.RawConfig) string {
 		}
 	}
 	return ""
+}
+
+// These constructor inputs have no external assets or persistent workers.
+// Extended transports and credential files have separate preparation paths.
+func baseOutboundFields(proxy map[string]any, protocolFields ...string) bool {
+	for field, value := range proxy {
+		field = strings.ToLower(field)
+		switch field {
+		case "name", "type", "server", "port", "udp", "dialer-proxy", "ip-version":
+			continue
+		case "network":
+			if value == "" || value == "tcp" {
+				continue
+			}
+		}
+		if !slices.Contains(protocolFields, field) {
+			return false
+		}
+	}
+	return true
+}
+
+func createsSnellPool(proxy map[string]any) bool {
+	for field, value := range proxy {
+		if strings.EqualFold(field, "version") {
+			version, ok := value.(int)
+			if !ok || version == 2 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func resourceDNS(raw *config.RawConfig) bool {

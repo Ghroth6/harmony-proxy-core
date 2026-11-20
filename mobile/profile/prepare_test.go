@@ -83,3 +83,51 @@ func TestPrepareDefersTlsAdapterWithUpstreamFieldCasing(t *testing.T) {
 		t.Fatalf("TLS constructor entered from a differently cased option: %+v", result)
 	}
 }
+
+func TestPrepareBaseOutboundProfilesThroughTheFixedParser(t *testing.T) {
+	const server = "    server: 127.0.0.1\n    port: 33887\n"
+	const userID = "    uuid: 064f7d13-9df6-42f8-897a-2e78c1b5c132\n"
+	root := t.TempDir()
+	for _, fixture := range []struct{ kind, fields string }{
+		{"direct", ""},
+		{"dns", ""},
+		{"reject", ""},
+		{"rematch", "    target-rematch-name: matched-inbound\n"},
+		{"http", server},
+		{"socks5", server},
+		{"ss", server + "    cipher: aes-128-gcm\n    password: local-fixture\n"},
+		{"ssr", server + "    cipher: aes-128-cfb\n    obfs: plain\n    protocol: origin\n    password: local-fixture\n"},
+		{"vmess", server + userID + "    alterId: 0\n    cipher: auto\n    network: tcp\n"},
+		{"vless", server + userID + "    network: tcp\n"},
+		{"trojan", server + "    password: local-fixture\n    sni: fixture.test\n"},
+		{"snell", server + "    version: 4\n    psk: local-fixture\n"},
+		{"ssh", server + "    username: fixture\n    password: local-fixture\n"},
+	} {
+		t.Run(fixture.kind, func(t *testing.T) {
+			input := []byte("proxies:\n  - name: chosen\n    type: " + fixture.kind + "\n" + fixture.fields + "rules: ['MATCH,chosen']\n")
+			result := profile.Prepare("base-"+fixture.kind, input, root)
+			if result.State != "ready" || result.Code != "" {
+				t.Fatalf("base outbound %s was not prepared: %+v", fixture.kind, result)
+			}
+		})
+	}
+}
+
+func TestPrepareChecksBaseOutboundValuesAndDefersExternalConstructorInputs(t *testing.T) {
+	root := t.TempDir()
+	for _, fixture := range []struct{ name, input, state, code string }{
+		{"rematch-missing-target", "    type: rematch\n", "invalid", "PROFILE_PARSE_INVALID"},
+		{"invalid-shadowsocks-cipher", "    type: ss\n    server: 127.0.0.1\n    port: 12345\n    cipher: fixture-unknown\n    password: local-fixture\n", "invalid", "PROFILE_PARSE_INVALID"},
+		{"local-ssh-file", "    type: ssh\n    server: 127.0.0.1\n    port: 12345\n    username: fixture\n    PRIVATE-KEY: ./not-a-preparation-asset\n", "deferred", "PROFILE_ADAPTER_DEFERRED"},
+		{"vmess-shared-transport", "    type: vmess\n    server: 127.0.0.1\n    port: 12345\n    network: grpc\n", "deferred", "PROFILE_ADAPTER_DEFERRED"},
+		{"snell-reusable", "    type: snell\n    server: 127.0.0.1\n    port: 12345\n    version: 4\n    reuse: true\n    psk: local-fixture\n", "deferred", "PROFILE_ADAPTER_DEFERRED"},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			input := []byte("proxies:\n  - name: chosen\n" + fixture.input + "rules: ['MATCH,chosen']\n")
+			result := profile.Prepare(fixture.name, input, root)
+			if result.State != fixture.state || result.Code != fixture.code {
+				t.Fatalf("outbound preparation: %+v", result)
+			}
+		})
+	}
+}
