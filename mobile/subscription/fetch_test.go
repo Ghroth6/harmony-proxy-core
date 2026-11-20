@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -19,6 +20,29 @@ import (
 	"github.com/metacubex/mihomo/listener/inner"
 	"github.com/metacubex/mihomo/mobile/subscription"
 )
+
+func TestOnlyOneBoundedSubscriptionIntervalHeaderIsReturned(t *testing.T) {
+	inner.New(nil)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/duplicate":
+			w.Header().Add("profile-update-interval", "2")
+			w.Header().Add("profile-update-interval", "3")
+		case "/oversized":
+			w.Header().Set("profile-update-interval", strings.Repeat("1", 128))
+		default:
+			w.Header().Set("profile-update-interval", "120")
+		}
+		fmt.Fprint(w, "complete source")
+	}))
+	defer server.Close()
+	for path, wanted := range map[string]string{"/duplicate": "", "/oversized": "", "/valid": "120"} {
+		result := subscription.Fetch(context.Background(), server.URL+path, 64)
+		if result.Code != "" || string(result.Body) != "complete source" || result.UpdateInterval != wanted {
+			t.Fatalf("%s interval %q with result %q and body %q", path, result.UpdateInterval, result.Code, result.Body)
+		}
+	}
+}
 
 func TestHttpSourceUsesDirectOnlyBeforeInternalDelivery(t *testing.T) {
 	inner.New(nil)
