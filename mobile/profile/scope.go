@@ -119,6 +119,25 @@ func ParseDeferral(raw *config.RawConfig) string {
 				!baseOutboundFields(proxy, "network", "private-key", "public-key", "sni", "handshake-timeout", "skip-cert-verify") {
 				return "PROFILE_ADAPTER_DEFERRED"
 			}
+		case "wireguard":
+			if !baseOutboundFields(proxy, "ip", "ipv6", "private-key", "public-key", "pre-shared-key", "ip-stack",
+				"allowed-ips", "reserved", "mtu", "workers", "persistent-keepalive", "peers") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "easytier":
+			if easyTierUDPRequested(proxy) {
+				return "PROFILE_EASYTIER_UDP_DEFERRED"
+			}
+			if !baseOutboundFields(proxy, "network-name", "network-secret", "hostname", "ipv4", "dhcp", "peers",
+				"listeners", "no-listener", "stun-servers", "stun-servers-v6", "disable-p2p", "enable-encryption", "accept-dns") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "openvpn":
+			if !baseOutboundFields(proxy, "proto", "dev", "ca", "cert", "key", "cipher", "data-ciphers",
+				"data-ciphers-fallback", "auth", "username", "password", "ip-stack", "mtu", "handshake-timeout",
+				"tls-auth", "key-direction", "tls-crypt", "tls-crypt-v2", "tran-window") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
 		default:
 			return "PROFILE_ADAPTER_DEFERRED"
 		}
@@ -129,6 +148,15 @@ func ParseDeferral(raw *config.RawConfig) string {
 		}
 	}
 	return ""
+}
+
+func easyTierUDPRequested(proxy map[string]any) bool {
+	for field, value := range proxy {
+		if strings.EqualFold(field, "udp") {
+			return value != false
+		}
+	}
+	return false
 }
 
 func textField(proxy map[string]any, name string) string {
