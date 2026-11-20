@@ -61,6 +61,7 @@ type Engine struct {
 	sessionMode     *tunnel.TunnelMode
 	nodeGraph       *runNodes
 	nodeStore       NodePreferenceStore
+	ruleResources   atomic.Pointer[runRuleResources]
 	// One activation fence survives for the run so Stop can reject any later
 	// replacement even while it waits for the engine mutex.
 	startup atomic.Pointer[startup]
@@ -129,6 +130,9 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if err != nil {
 		return e.failStart(device, "VPN_CONFIG_INVALID")
 	}
+	if code := profile.RuleResourceDeferral(raw); code != "" {
+		return e.failStart(device, code)
+	}
 	if vpn {
 		if _, err := parseOptions(options); err != nil {
 			return e.failStart(device, "VPN_TUN_OPTIONS_INVALID")
@@ -167,6 +171,10 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 		return e.failStart(device, "VPN_CONFIG_INVALID")
 	}
 	configuration.Profile.StoreSelected = false
+	if !e.installRuleResources(generation, options.ConfigurationID, raw, configuration) {
+		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(configuration))
+		return e.failStart(device, "PROFILE_RULE_RESOURCE_OWNER_INVALID")
+	}
 	e.nodeGraph = &runNodes{configurationID: options.ConfigurationID, config: configuration}
 	e.applied = true
 	if err := executor.ApplyConfigSuspended(configuration, true); err != nil {
@@ -245,6 +253,9 @@ func (e *Engine) Stop(generation uint64) Snapshot {
 		// Close fresh physical socket admission while startup or reload unwinds.
 		_ = e.protected.Unregister(generation)
 	}
+	if resources := e.ruleResources.Load(); resources != nil && resources.generation == generation {
+		resources.cancel()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if generation == 0 || generation != e.last.Generation {
@@ -262,6 +273,7 @@ func (e *Engine) stopLocked(code string) Snapshot {
 	if e.applied {
 		tunnel.OnSuspend()
 	}
+	e.closeErr = errors.Join(e.closeErr, e.releaseRuleResources())
 	e.requests.stop()
 	protectionResult := e.protected.Unregister(e.last.Generation)
 	if e.transport != nil {
