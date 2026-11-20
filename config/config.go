@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -622,7 +623,7 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
 	return rawCfg, nil
 }
 
-func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
+func ParseRawConfig(rawCfg *RawConfig) (_ *Config, err error) {
 	config := &Config{}
 	log.Infoln("Start initial configuration in progress") //Segment finished in xxm
 	startTime := time.Now()
@@ -681,6 +682,14 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	}
 	config.Proxies = proxies
 	config.Providers = providers
+	parsed := false
+	defer func() {
+		if !parsed {
+			if releaseErr := ReleaseProxyState(proxies, providers); releaseErr != nil {
+				err = errors.Join(err, releaseErr)
+			}
+		}
+	}()
 
 	listeners, err := parseListeners(rawCfg)
 	if err != nil {
@@ -752,7 +761,28 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	elapsedTime := time.Since(startTime) / time.Millisecond                     // duration in ms
 	log.Infoln("Initial configuration complete, total time: %dms", elapsedTime) //Segment finished in xxm
 
+	parsed = true
 	return config, nil
+}
+
+var ErrProxyRelease = errors.New("proxy resources could not be released")
+
+// ReleaseProxyState releases a proxy set that was never applied or has
+// already been replaced by its owner. Providers stop before their adapters.
+func ReleaseProxyState(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) error {
+	var release error
+	for _, provider := range providers {
+		if closer, ok := provider.(io.Closer); ok {
+			release = errors.Join(release, closer.Close())
+		}
+	}
+	for _, proxy := range proxies {
+		release = errors.Join(release, proxy.Close())
+	}
+	if release != nil {
+		return errors.Join(ErrProxyRelease, release)
+	}
+	return nil
 }
 
 //go:linkname temporaryUpdateGeneral
@@ -880,6 +910,15 @@ func parseTLS(cfg *RawConfig) (*TLS, error) {
 func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
 	proxies = make(map[string]C.Proxy)
 	providersMap = make(map[string]P.ProxyProvider)
+	ownedProxies, ownedProviders := proxies, providersMap
+	parsed := false
+	defer func() {
+		if !parsed {
+			if releaseErr := ReleaseProxyState(ownedProxies, ownedProviders); releaseErr != nil {
+				err = errors.Join(err, releaseErr)
+			}
+		}
+	}()
 	proxiesConfig := cfg.Proxy
 	groupsConfig := cfg.ProxyGroup
 	providersConfig := cfg.ProxyProvider
@@ -906,7 +945,11 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 		}
 
 		if _, exist := proxies[proxy.Name()]; exist {
-			return nil, nil, fmt.Errorf("proxy %s is the duplicate name", proxy.Name())
+			duplicate := fmt.Errorf("proxy %s is the duplicate name", proxy.Name())
+			if releaseErr := proxy.Close(); releaseErr != nil {
+				duplicate = errors.Join(duplicate, ErrProxyRelease, releaseErr)
+			}
+			return nil, nil, duplicate
 		}
 		proxies[proxy.Name()] = proxy
 		proxyList = append(proxyList, proxy.Name())
@@ -958,7 +1001,11 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 
 		groupName := group.Name()
 		if _, exist := proxies[groupName]; exist {
-			return nil, nil, fmt.Errorf("proxy group %s: the duplicate name", groupName)
+			duplicate := fmt.Errorf("proxy group %s: the duplicate name", groupName)
+			if releaseErr := group.Close(); releaseErr != nil {
+				duplicate = errors.Join(duplicate, ErrProxyRelease, releaseErr)
+			}
+			return nil, nil, duplicate
 		}
 
 		proxies[groupName] = adapter.NewProxy(group)
@@ -995,6 +1042,7 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 		return nil, nil, err
 	}
 
+	parsed = true
 	return proxies, providersMap, nil
 }
 
