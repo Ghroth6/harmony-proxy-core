@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/mobile/profile"
 	"github.com/metacubex/mihomo/mobile/protection"
 	"github.com/metacubex/mihomo/mobile/vpntun"
 )
@@ -72,6 +73,10 @@ func TestVpnNeedsProtectionAndReleasesItsRealListener(t *testing.T) {
 		}
 		if queried := engine.Query(generation); queried.State != "running" {
 			t.Fatalf("query: %+v", queried)
+		}
+		blocked := profile.Prepare("active", configuration, home)
+		if blocked.State != "deferred" || blocked.Code != "PROFILE_PROCESS_DEFERRED" {
+			t.Fatalf("active generation allowed preparation in its process: %+v", blocked)
 		}
 		duplicate := &packetDevice{}
 		if started := engine.Start(generation, duplicate, configuration, options); started.State != "running" ||

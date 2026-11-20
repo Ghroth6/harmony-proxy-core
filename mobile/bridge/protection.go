@@ -12,6 +12,7 @@ import "C"
 import (
 	"unsafe"
 
+	"github.com/metacubex/mihomo/mobile/profile"
 	"github.com/metacubex/mihomo/mobile/protection"
 )
 
@@ -20,11 +21,14 @@ var mobileProtectionHookStatus = mobileProtectionGate.InstallDialerHook()
 
 //export cb_protection_register_v1
 func cb_protection_register_v1(generation C.uint64_t, callback C.cb_protect_socket_fn_v1, callbackContext unsafe.Pointer) C.int32_t {
-	if callback == nil {
+	if callback == nil || generation == 0 || generation > 0x7fffffff {
 		return C.int32_t(protection.Invalid)
 	}
 	if mobileProtectionHookStatus != protection.Success {
 		return C.int32_t(protection.Failed)
+	}
+	if !profile.EnterRuntime() {
+		return C.int32_t(protection.Inactive)
 	}
 	return C.int32_t(mobileProtectionGate.Register(uint64(generation), func(generation, request uint64, fd uintptr) int32 {
 		if fd > 0x7fffffff {

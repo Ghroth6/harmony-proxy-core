@@ -1,0 +1,117 @@
+package profile
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"github.com/metacubex/mihomo/config"
+	C "github.com/metacubex/mihomo/constant"
+	_ "github.com/metacubex/mihomo/hub/executor" // links the fixed parser's temporary general update
+	"github.com/metacubex/mihomo/mobile/validation"
+)
+
+type Receipt struct {
+	SchemaVersion int                     `json:"schemaVersion"`
+	OperationID   string                  `json:"operationId"`
+	State         string                  `json:"state"`
+	Code          string                  `json:"code"`
+	InputDigest   string                  `json:"inputDigest"`
+	CoreIdentity  validation.CoreIdentity `json:"coreIdentity"`
+}
+
+var prepareMu sync.Mutex
+
+// Prepare checks the actual parser without applying the resulting config.
+// The process is dedicated to preparation, and the caller provides its own
+// private writable root. Each successful admission gets a fresh directory.
+func Prepare(operationID string, input []byte, preparationRoot string) (receipt Receipt) {
+	digest := sha256.Sum256(input)
+	receipt = Receipt{
+		SchemaVersion: 1, OperationID: operationID,
+		InputDigest: "sha256:" + hex.EncodeToString(digest[:]), CoreIdentity: validation.Identity(),
+	}
+	if len(operationID) == 0 || len(operationID) > validation.MaxOperationBytes || len(input) > validation.MaxInputBytes {
+		receipt.State, receipt.Code = "failure", "PROFILE_REQUEST_INVALID"
+		return receipt
+	}
+	if !claimProcess(preparationProcess) {
+		receipt.State, receipt.Code = "deferred", "PROFILE_PROCESS_DEFERRED"
+		return receipt
+	}
+	prepareMu.Lock()
+	defer prepareMu.Unlock()
+	defer func() {
+		if recover() != nil {
+			receipt.State, receipt.Code = "failure", "PROFILE_PARSER_FAILED"
+		}
+	}()
+	if isEncrypted(input) {
+		receipt.State, receipt.Code = "deferred", "PROFILE_RESOURCE_DEFERRED"
+		return receipt
+	}
+	raw, err := DecodeRuntime(input)
+	if err != nil {
+		receipt.State, receipt.Code = "invalid", "PROFILE_FORMAT_INVALID"
+		if errors.Is(err, ErrTransparentListener) {
+			receipt.Code = "PROFILE_TRANSPARENT_LISTENER_UNSUPPORTED"
+		}
+		return receipt
+	}
+	if code := deferReason(raw); code != "" {
+		receipt.State, receipt.Code = "deferred", code
+		return receipt
+	}
+	if !filepath.IsAbs(preparationRoot) {
+		receipt.State, receipt.Code = "deferred", "PROFILE_SCRATCH_UNAVAILABLE"
+		return receipt
+	}
+	root := filepath.Clean(preparationRoot)
+	if stat, err := os.Lstat(root); err != nil || !stat.IsDir() {
+		receipt.State, receipt.Code = "deferred", "PROFILE_SCRATCH_UNAVAILABLE"
+		return receipt
+	}
+	scratch, err := os.MkdirTemp(root, "clashoh-prepare-")
+	if err != nil {
+		receipt.State, receipt.Code = "deferred", "PROFILE_SCRATCH_UNAVAILABLE"
+		return receipt
+	}
+	previousHome := C.Path.HomeDir()
+	C.SetHomeDir(scratch)
+	defer func() {
+		C.SetHomeDir(previousHome)
+		// The safe parse path produces no files. Refuse a ready result if
+		// a future engine change creates an unexpected persistent artifact.
+		if err := os.Remove(scratch); err != nil {
+			receipt.State, receipt.Code = "failure", "PROFILE_CLEANUP_FAILED"
+		}
+	}()
+	parsed, err := config.ParseRawConfig(raw)
+	if err != nil {
+		receipt.State, receipt.Code = "invalid", "PROFILE_PARSE_INVALID"
+		return receipt
+	}
+	if closeParsed(parsed) != nil {
+		receipt.State, receipt.Code = "failure", "PROFILE_CLEANUP_FAILED"
+		return receipt
+	}
+	receipt.State = "ready"
+	return receipt
+}
+
+func closeParsed(parsed *config.Config) error {
+	var err error
+	for _, provider := range parsed.Providers {
+		if closer, ok := provider.(io.Closer); ok {
+			err = errors.Join(err, closer.Close())
+		}
+	}
+	for _, proxy := range parsed.Proxies {
+		err = errors.Join(err, proxy.Close())
+	}
+	return err
+}

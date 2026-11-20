@@ -3,7 +3,6 @@
 package vpntun
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -14,6 +13,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/listener"
+	"github.com/metacubex/mihomo/mobile/profile"
 	"github.com/metacubex/mihomo/mobile/protection"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
@@ -60,10 +60,17 @@ func (e *Engine) Start(generation uint64, device PacketDevice, input []byte, opt
 		return rejectDevice(generation, device, "VPN_RUN_BUSY")
 	}
 	e.last = Snapshot{Generation: generation, State: "stopped"}
+	if !profile.EnterRuntime() {
+		return e.failStart(device, "VPN_PREPARATION_PROCESS")
+	}
 	if !e.protected.Ready(generation) {
 		return e.failStart(device, "VPN_PROTECTION_UNAVAILABLE")
 	}
-	if len(bytes.TrimSpace(input)) == 0 {
+	raw, err := profile.DecodeRuntime(input)
+	if errors.Is(err, profile.ErrTransparentListener) {
+		return e.failStart(device, "VPN_TRANSPARENT_LISTENER_UNSUPPORTED")
+	}
+	if err != nil {
 		return e.failStart(device, "VPN_CONFIG_INVALID")
 	}
 	if _, err := parseOptions(options); err != nil {
@@ -83,17 +90,6 @@ func (e *Engine) Start(generation uint64, device PacketDevice, input []byte, opt
 		C.SetHomeDir(home)
 		e.home = home
 	}
-	raw, err := config.UnmarshalRawConfig(input)
-	if err != nil {
-		return e.failStart(device, "VPN_CONFIG_INVALID")
-	}
-	if raw.RedirPort != 0 || raw.TProxyPort != 0 || raw.IPTables.Enable {
-		return e.failStart(device, "VPN_TRANSPARENT_LISTENER_UNSUPPORTED")
-	}
-	// System capture and physical interface selection belong to the platform.
-	raw.Interface, raw.RoutingMark = "", 0
-	raw.Tun.Enable, raw.Tun.AutoRoute, raw.Tun.AutoDetectInterface = false, false, false
-	raw.Listeners = supportedVpnListeners(raw.Listeners)
 	configuration, err := config.ParseRawConfig(raw)
 	if err != nil {
 		return e.failStart(device, "VPN_CONFIG_INVALID")
@@ -120,18 +116,6 @@ func (e *Engine) Start(generation uint64, device PacketDevice, input []byte, opt
 	}
 	e.last = Snapshot{Generation: generation, State: "running"}
 	return e.last
-}
-
-func supportedVpnListeners(listeners []map[string]any) []map[string]any {
-	kept := make([]map[string]any, 0, len(listeners))
-	for _, item := range listeners {
-		switch item["type"] {
-		case "redir", "tproxy", "tun":
-			continue
-		}
-		kept = append(kept, item)
-	}
-	return kept
 }
 
 func bindingsReady(cfg *config.Config) bool {

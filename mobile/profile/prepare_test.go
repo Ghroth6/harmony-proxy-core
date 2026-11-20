@@ -1,0 +1,85 @@
+package profile_test
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/mobile/profile"
+)
+
+func TestPrepareChecksActualRuleReferencesInItsOwnDirectory(t *testing.T) {
+	root := t.TempDir()
+	sentinel := filepath.Join(root, "owner-marker")
+	if err := os.WriteFile(sentinel, []byte("preserved"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	home := C.Path.HomeDir()
+	valid := []byte("mode: rule\nrules:\n  - MATCH,DIRECT\n")
+	ready := profile.Prepare("ready", valid, root)
+	if ready.State != "ready" || ready.Code != "" || ready.OperationID != "ready" ||
+		ready.InputDigest != "sha256:b5b6c946599ba24dcbd5ae949a411bf7322d8e2ccb5376eae4c8fe27a4fd1833" {
+		t.Fatalf("ready receipt: %+v", ready)
+	}
+	invalid := profile.Prepare("invalid", []byte("mode: rule\nrules:\n  - MATCH,missing-route\n"), root)
+	if invalid.State != "invalid" || invalid.Code != "PROFILE_PARSE_INVALID" || invalid.InputDigest == ready.InputDigest {
+		t.Fatalf("invalid semantic input: %+v", invalid)
+	}
+	after := profile.Prepare("retry", valid, root)
+	if after.State != "ready" || C.Path.HomeDir() != home {
+		t.Fatalf("failed previous parse changed preparation home or admitted values: %+v, home %q", after, C.Path.HomeDir())
+	}
+	if profile.EnterRuntime() {
+		t.Fatal("the process admitted runtime after profile preparation")
+	}
+	children, err := os.ReadDir(root)
+	if err != nil || len(children) != 1 || children[0].Name() != "owner-marker" {
+		t.Fatalf("scratch directory was not retired: %v, %v", children, err)
+	}
+	contents, err := os.ReadFile(sentinel)
+	if err != nil || string(contents) != "preserved" {
+		t.Fatalf("preparation changed owner file: %q %v", contents, err)
+	}
+}
+
+func TestPrepareDefersResourceSideEffectsAndPersistentFakeIP(t *testing.T) {
+	var requests atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	defer remote.Close()
+	root := t.TempDir()
+	provider := []byte(fmt.Sprintf("proxy-providers:\n  remote:\n    type: http\n    url: %s\n    path: ./remote.yaml\nrules: [\"MATCH,DIRECT\"]\n", remote.URL))
+	cases := [][]byte{provider,
+		[]byte("rules: [\"AND,((GEOIP,CN),(NETWORK,TCP)),DIRECT\"]\n"),
+		[]byte("dns:\n  enhanced-mode: fake-ip\nprofile:\n  store-fake-ip: true\n"),
+		[]byte("dns:\n  nameserver-policy:\n    geosite:cn: [1.1.1.1]\n"),
+	}
+	for index, input := range cases {
+		result := profile.Prepare(fmt.Sprint(index), input, root)
+		if result.State != "deferred" || result.Code != "PROFILE_RESOURCE_DEFERRED" {
+			t.Fatalf("case %d admitted external state or networking: %+v", index, result)
+		}
+	}
+	available := profile.Prepare("static", []byte("proxies:\n  - name: local\n    type: http\n    server: 127.0.0.1\n    port: 12345\nproxy-groups:\n  - name: configured\n    type: select\n    proxies: [local, DIRECT]\nrules: [\"MATCH,configured\"]\n"), root)
+	if available.State != "ready" || available.Code != "" {
+		t.Fatalf("plain static proxy graph failed semantic preparation: %+v", available)
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("deferred preparation contacted the configured provider %d times", requests.Load())
+	}
+	children, err := os.ReadDir(root)
+	if err != nil || len(children) != 0 {
+		t.Fatalf("deferred preparation wrote files: %v, %v", children, err)
+	}
+}
+
+func TestPrepareDefersTlsAdapterWithUpstreamFieldCasing(t *testing.T) {
+	result := profile.Prepare("tls", []byte("proxies:\n  - name: local\n    type: http\n    server: 127.0.0.1\n    port: 12345\n    TLS: true\n"), t.TempDir())
+	if result.State != "deferred" || result.Code != "PROFILE_ADAPTER_DEFERRED" {
+		t.Fatalf("TLS constructor entered from a differently cased option: %+v", result)
+	}
+}

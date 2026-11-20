@@ -8,6 +8,14 @@ On Windows, use `scripts/build-mobile.ps1` with the verified OHOS Go binary and 
 
 The first slice uses the fixed source tree's empty CA asset and bundles no Geo files. The receipt records the exact asset hash and size. Android release CA refresh, TLS trust in actual network use and device loading each require their corresponding evidence. The build selects the upstream `no_fake_tcp` stub for the confirmed OHOS limit.
 
+## Scoped profile preparation
+
+The [profile preparation ABI](include/cb_profile.h) runs in the separate preparation process. The application passes a private writable preparation root. For each checked input, the core creates an empty child directory, shares the effective YAML decode and OHOS normalization with VPN startup, invokes the fixed Mihomo parser, disposes of parsed adapters and restores its prior home. A process that has taken the runtime role returns `PROFILE_PROCESS_DEFERRED`.
+
+The readiness receipt binds the exact input digest and parser identity. The current safe scope includes stateless DIRECT, reject, plain HTTP and SOCKS5, static select groups, and rules without resource dependencies. Provider graphs, Geo references including nested rule expressions, encrypted profiles, persistent fake-IP, and unaudited adapter constructors return a deferred receipt. Ready covers semantic parsing and cleanup in this scope. Actual binding, network use and configuration adoption are subsequent runtime operations.
+
+The fixed parser temporarily applies general settings, and some rule and DNS parse paths can initialize Geo databases or persistent fake-IP storage. The admission checks keep those paths outside this operation. The safe parsers create local objects with no provider initialization, active network tasks or opened listeners, including parse failures after a proxy has been constructed. Unexpected scratch files are retained and reported as a cleanup failure.
+
 ## System VPN start and stop
 
 The OHOS library exports the [VPN operation ABI](include/cb_vpn.h) and the [socket protection ABI](include/cb_protection.h). The application registers its protection callback for one generation before it supplies the effective configuration and a duplicated TUN fd. The core receives ownership of that duplicate on entry. The platform still owns the original fd. A rejected protection callback stops that physical socket before it connects or sends. The gate uses the upstream Mihomo socket hook for this path.
