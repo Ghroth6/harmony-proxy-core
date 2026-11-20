@@ -47,7 +47,7 @@ func TestPrepareChecksActualRuleReferencesInItsOwnDirectory(t *testing.T) {
 	}
 }
 
-func TestPrepareDefersResourceSideEffectsAndPersistentFakeIP(t *testing.T) {
+func TestPrepareDefersResourceSideEffects(t *testing.T) {
 	var requests atomic.Int32
 	remote := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
 	defer remote.Close()
@@ -55,7 +55,6 @@ func TestPrepareDefersResourceSideEffectsAndPersistentFakeIP(t *testing.T) {
 	provider := []byte(fmt.Sprintf("proxy-providers:\n  remote:\n    type: http\n    url: %s\n    path: ./remote.yaml\nrules: [\"MATCH,DIRECT\"]\n", remote.URL))
 	cases := [][]byte{provider,
 		[]byte("rules: [\"AND,((GEOIP,CN),(NETWORK,TCP)),DIRECT\"]\n"),
-		[]byte("dns:\n  enhanced-mode: fake-ip\nprofile:\n  store-fake-ip: true\n"),
 		[]byte("dns:\n  nameserver-policy:\n    geosite:cn: [1.1.1.1]\n"),
 	}
 	for index, input := range cases {
@@ -77,10 +76,64 @@ func TestPrepareDefersResourceSideEffectsAndPersistentFakeIP(t *testing.T) {
 	}
 }
 
+func TestPreparePersistentFakeIPValidatesWithoutTouchingAnyCache(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "cache.db")
+	if err := os.WriteFile(cache, []byte("preexisting owner data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	valid := []byte("dns: {enable: true, enhanced-mode: fake-ip, fake-ip-range: 28.0.0.0/8, nameserver: ['system://']}\nprofile: {store-fake-ip: true}\n")
+	result := profile.Prepare("durable-fake-ip", valid, root)
+	if result.State != "ready" || result.InputDigest == "" {
+		t.Fatalf("precheck did not validate the effective fake-IP profile: %+v", result)
+	}
+	bad := []byte("dns: {enable: true, enhanced-mode: fake-ip, fake-ip-range: 28.0.0.0/32, nameserver: ['system://']}\nprofile: {store-fake-ip: true}\n")
+	if result := profile.Prepare("invalid-pool", bad, root); result.State != "invalid" || result.Code != "PROFILE_PARSE_INVALID" {
+		t.Fatalf("precheck accepted an unusable pool: %+v", result)
+	}
+	saved, err := os.ReadFile(cache)
+	children, listErr := os.ReadDir(root)
+	if err != nil || listErr != nil || string(saved) != "preexisting owner data" || len(children) != 1 {
+		t.Fatalf("preparation retained scratch or changed the existing cache: %s %v %v %v", saved, children, err, listErr)
+	}
+}
+
+func TestPrepareReportsActualDNSAndSnifferParseFailures(t *testing.T) {
+	root := t.TempDir()
+	for _, input := range []string{
+		"dns: {enable: true, nameserver: []}\n",
+		"dns: {enable: true, nameserver: ['system://'], default-nameserver: []}\n",
+		"sniffer: {enable: true, sniff: {HTTP: {ports: ['8000-not-a-port']}}}\n",
+	} {
+		if result := profile.Prepare("invalid-setting", []byte(input), root); result.State != "invalid" || result.Code != "PROFILE_PARSE_INVALID" {
+			t.Fatalf("invalid configuration got %+v: %q", result, input)
+		}
+	}
+}
+
 func TestPrepareDefersTlsAdapterWithUpstreamFieldCasing(t *testing.T) {
 	result := profile.Prepare("tls", []byte("proxies:\n  - name: local\n    type: http\n    server: 127.0.0.1\n    port: 12345\n    TLS: true\n"), t.TempDir())
 	if result.State != "deferred" || result.Code != "PROFILE_ADAPTER_DEFERRED" {
 		t.Fatalf("TLS constructor entered from a differently cased option: %+v", result)
+	}
+}
+
+func TestPrepareStaticAutomaticGroupsWithoutHealthRequests(t *testing.T) {
+	var requests atomic.Int32
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer endpoint.Close()
+	root := t.TempDir()
+	for _, kind := range []string{"url-test", "fallback", "load-balance"} {
+		input := []byte(fmt.Sprintf("proxy-groups:\n - {name: A, type: %s, proxies: [DIRECT, REJECT], url: %q}\nrules: ['MATCH,A']\n", kind, endpoint.URL))
+		if got := profile.Prepare(kind, input, root); got.State != "ready" || got.Code != "" {
+			t.Fatalf("%s did not reach scoped fixed parser: %+v", kind, got)
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("preparing static automatic groups made %d health requests", requests.Load())
 	}
 }
 

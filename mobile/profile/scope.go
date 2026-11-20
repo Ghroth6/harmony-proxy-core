@@ -143,7 +143,9 @@ func ParseDeferral(raw *config.RawConfig) string {
 		}
 	}
 	for _, group := range raw.ProxyGroup {
-		if group["type"] != "select" {
+		switch group["type"] {
+		case "select", "url-test", "fallback", "load-balance":
+		default:
 			return "PROFILE_ADAPTER_DEFERRED"
 		}
 	}
@@ -207,9 +209,6 @@ func resourceDNS(raw *config.RawConfig) bool {
 		return true
 	}
 	if dns.EnhancedMode == C.DNSFakeIP {
-		if raw.Profile.StoreFakeIP {
-			return true
-		}
 		if dns.FakeIPFilterMode == C.FilterRule {
 			if resourceRules(dns.FakeIPFilter) {
 				return true

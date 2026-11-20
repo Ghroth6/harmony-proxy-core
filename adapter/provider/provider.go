@@ -376,7 +376,12 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 		schema := &ProxySchema{}
 
 		// decrypt config
-		buf, err := age.DecryptBytes(buf, ageSecretKey)
+		var err error
+		if ageSecretKey != "" {
+			buf, err = age.DecryptBytesScoped(buf, -1, ageSecretKey)
+		} else {
+			buf, err = age.DecryptBytes(buf)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("decrypt config error: %w", err)
 		}

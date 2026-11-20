@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/metacubex/mihomo/common/atomic"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 )
@@ -16,7 +17,7 @@ type SelectorOption struct {
 type Selector struct {
 	*GroupBase
 	disableUDP bool
-	selected   string
+	selected   atomic.TypedValue[string]
 	testUrl    string
 }
 
@@ -76,6 +77,8 @@ func (s *Selector) MarshalJSON() ([]byte, error) {
 	})
 }
 
+func (s *Selector) HealthCheckURL() string { return s.testUrl }
+
 func (s *Selector) Now() string {
 	return s.selectedProxy(false).Name()
 }
@@ -83,7 +86,7 @@ func (s *Selector) Now() string {
 func (s *Selector) Set(name string) error {
 	for _, proxy := range s.GetProxies(false) {
 		if proxy.Name() == name {
-			s.selected = name
+			s.selected.Store(name)
 			return nil
 		}
 	}
@@ -92,7 +95,28 @@ func (s *Selector) Set(name string) error {
 }
 
 func (s *Selector) ForceSet(name string) {
-	s.selected = name
+	s.selected.Store(name)
+}
+
+// SetIfChanged applies an explicit user selection against the actual list.
+// An injected empty-list fallback is not a selectable member.
+func (s *Selector) SetIfChanged(name string) (bool, error) {
+	proxies := s.ListedProxies(false)
+	for _, proxy := range proxies {
+		if proxy.Name() != name {
+			continue
+		}
+		for {
+			previous := s.selected.Load()
+			if s.selectProxy(proxies, previous).Name() == name {
+				return false, nil
+			}
+			if s.selected.CompareAndSwap(previous, name) {
+				return true, nil
+			}
+		}
+	}
+	return false, errors.New("proxy not exist")
 }
 
 // Unwrap implements C.ProxyAdapter
@@ -101,9 +125,12 @@ func (s *Selector) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 }
 
 func (s *Selector) selectedProxy(touch bool) C.Proxy {
-	proxies := s.GetProxies(touch)
+	return s.selectProxy(s.GetProxies(touch), s.selected.Load())
+}
+
+func (s *Selector) selectProxy(proxies []C.Proxy, selected string) C.Proxy {
 	for _, proxy := range proxies {
-		if proxy.Name() == s.selected {
+		if proxy.Name() == selected {
 			return proxy
 		}
 	}
@@ -134,7 +161,7 @@ func NewSelector(option GroupCommonOption, selectorOption SelectorOption, emptyF
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
 		}),
-		selected:   selectorOption.DefaultSelected,
+		selected:   atomic.NewTypedValue(selectorOption.DefaultSelected),
 		disableUDP: option.DisableUDP,
 		testUrl:    option.URL,
 	}, nil

@@ -10,8 +10,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/listener"
 	"github.com/metacubex/mihomo/mobile/network"
@@ -30,6 +32,7 @@ type Snapshot struct {
 type ProxyOptions struct {
 	Home              string `json:"home"`
 	NetworkGeneration uint64 `json:"networkGeneration"`
+	ConfigurationID   string `json:"configurationId,omitempty"`
 }
 
 const (
@@ -58,6 +61,8 @@ type Engine struct {
 	profileRevision uint64
 	traffic         trafficBaseline
 	sessionMode     *tunnel.TunnelMode
+	nodeGraph       *runNodes
+	nodeStore       NodePreferenceStore
 	// One activation fence survives for the run so Stop can reject any later
 	// replacement even while it waits for the engine mutex.
 	startup atomic.Pointer[startup]
@@ -79,7 +84,7 @@ func (e *Engine) Start(generation uint64, device PacketDevice, input []byte, opt
 // StartProxy activates only explicit listeners, with no system TUN or VPN
 // protection callback. The same configuration and network ownership apply.
 func (e *Engine) StartProxy(generation uint64, input []byte, options ProxyOptions) Snapshot {
-	return e.start(generation, nil, input, Options{Home: options.Home, NetworkGeneration: options.NetworkGeneration})
+	return e.start(generation, nil, input, Options{Home: options.Home, NetworkGeneration: options.NetworkGeneration, ConfigurationID: options.ConfigurationID})
 }
 
 func (e *Engine) start(generation uint64, device PacketDevice, input []byte, options Options) Snapshot {
@@ -156,6 +161,9 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if attempt.state.Load() == startCancelled {
 		return e.failStart(device, "VPN_START_CANCELLED")
 	}
+	if !runtimeDNSCacheReady(raw) {
+		return e.failStart(device, "VPN_DNS_CACHE_UNAVAILABLE")
+	}
 	configuration, err := config.ParseRawConfig(raw)
 	if err != nil {
 		if errors.Is(err, config.ErrProxyRelease) {
@@ -163,6 +171,8 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 		}
 		return e.failStart(device, "VPN_CONFIG_INVALID")
 	}
+	configuration.Profile.StoreSelected = false
+	e.nodeGraph = &runNodes{configurationID: options.ConfigurationID, config: configuration}
 	e.applied = true
 	if err := executor.ApplyConfigSuspended(configuration, true); err != nil {
 		e.closeErr = errors.Join(e.closeErr, err)
@@ -187,9 +197,11 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 			return e.stopLocked("VPN_TUN_IO_FAILED")
 		}
 	}
+	pruned := e.restoreNodePreferences()
 	if !attempt.state.CompareAndSwap(startPending, startCommitted) {
 		return e.stopLocked("VPN_START_CANCELLED")
 	}
+	e.pruneNodePreferences(pruned)
 	e.traffic = newTrafficBaseline()
 	tunnel.OnRunning()
 	e.profileRevision = 1
@@ -212,7 +224,11 @@ func bindingsReady(cfg *config.Config) bool {
 		listener.GetTuicConf().Enable != general.TuicServer.Enable {
 		return false
 	}
-	return listener.InboundListenersReady(cfg.Listeners)
+	dnsAddress := ""
+	if cfg.DNS.Enable {
+		dnsAddress = cfg.DNS.Listen
+	}
+	return dns.ListenerReady(dnsAddress) && listener.InboundListenersReady(cfg.Listeners)
 }
 
 func rejectDevice(generation uint64, device PacketDevice, code string) Snapshot {
@@ -248,6 +264,7 @@ func (e *Engine) Stop(generation uint64) Snapshot {
 
 func (e *Engine) stopLocked(code string) Snapshot {
 	e.sessionMode = nil
+	e.nodeGraph = nil
 	if attempt := e.startup.Load(); attempt != nil {
 		attempt.state.Store(startCancelled)
 	}
@@ -265,12 +282,17 @@ func (e *Engine) stopLocked(code string) Snapshot {
 			e.closeErr = errors.Join(e.closeErr, conn.Close())
 			return true
 		})
+		mapper := resolver.DefaultHostMapper
 		defaults, err := config.Parse(nil)
 		if err == nil {
+			defaults.Profile.StoreSelected = false
 			err = executor.ApplyConfigSuspended(defaults, true)
 			if !bindingsReady(defaults) {
 				err = errors.Join(err, errors.New("VPN reset did not release listeners"))
 			}
+		}
+		if mapper != nil {
+			mapper.StoreFakePoolState()
 		}
 		e.closeErr = errors.Join(e.closeErr, err)
 		e.applied = false
