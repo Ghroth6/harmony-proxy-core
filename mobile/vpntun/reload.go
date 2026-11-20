@@ -60,6 +60,7 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	}
 	tunnel.OnSuspend()
 	e.requests.stop()
+	e.health.stop()
 	if attempt.state.Load() != startPending {
 		return stop("RUN_RELOAD_CANCELLED")
 	}
