@@ -103,3 +103,11 @@ func cb_run_reload_v1(generation, expectedRevision C.uint64_t, configuration *C.
 	input := C.GoBytes(unsafe.Pointer(configuration), C.int(configurationSize))
 	return writeReceipt(mobileVpn.Reload(id, uint64(expectedRevision), input), output, outputSize)
 }
+
+//export cb_run_traffic_v1
+func cb_run_traffic_v1(generation C.uint64_t, output **C.uint8_t, outputSize *C.uint32_t) C.int32_t {
+	if !clearVpnOutput(output, outputSize) {
+		return 1
+	}
+	return writeReceipt(mobileVpn.Traffic(uint64(generation)), output, outputSize)
+}

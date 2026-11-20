@@ -56,6 +56,7 @@ type Engine struct {
 	requests        subscriptionRequests
 	networkLease    *network.Lease
 	profileRevision uint64
+	traffic         trafficBaseline
 	// One activation fence survives for the run so Stop can reject any later
 	// replacement even while it waits for the engine mutex.
 	startup atomic.Pointer[startup]
@@ -181,6 +182,7 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if !attempt.state.CompareAndSwap(startPending, startCommitted) {
 		return e.stopLocked("VPN_START_CANCELLED")
 	}
+	e.traffic = newTrafficBaseline()
 	tunnel.OnRunning()
 	e.profileRevision = 1
 	e.last = Snapshot{Generation: generation, State: "running"}

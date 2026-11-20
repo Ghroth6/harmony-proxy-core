@@ -39,3 +39,7 @@ On OHOS the system resolver uses the accepted DNS endpoints. A missing, offline 
 The [subscription download ABI](include/cb_subscription.h) borrows the running generation's existing Mihomo HTTP path. A synchronous error before the internal pipe is delivered permits the existing direct dial. Subsequent proxy, rule or TLS failures return to the caller on the same route. The receipt reports which transport accepted each hop. `none` means neither transport received the request.
 
 The operation returns bounded original bytes and response metadata after a successful HTTP response. HTTPS to HTTP redirects require a decision before the cleartext request is sent. A stopped generation rejects new requests and cancels its in-flight downloads. The application provides the stopped-state platform download path and owns validation, persistence and renewal policy.
+
+## Run traffic
+
+The VPN bridge exports `cb_run_traffic_v1` for the currently owned generation. The result contains an optional sample of upload and download bytes from the upstream Mihomo tracker, including its DIRECT path, since the generation activated. The sample reports elapsed monotonic milliseconds from activation. Startup uses a read-only baseline and same-generation reload retains it. Unavailable runs, transitions and counter regressions provide an explicit code and omit the sample. The display computes bytes per second from two valid samples of the same run.
