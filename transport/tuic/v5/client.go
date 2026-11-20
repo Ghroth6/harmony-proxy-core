@@ -63,6 +63,9 @@ func (t *clientImpl) SetLastVisited(last time.Time) {
 func (t *clientImpl) getQuicConn(ctx context.Context) (*quic.Conn, error) {
 	t.connMutex.Lock()
 	defer t.connMutex.Unlock()
+	if t.closed.Load() {
+		return nil, types.ClientClosed
+	}
 	if t.quicConn != nil {
 		return t.quicConn, nil
 	}
@@ -263,6 +266,11 @@ func (t *clientImpl) Close() {
 	if t.openStreams.Load() == 0 {
 		t.forceClose(nil, types.ClientClosed)
 	}
+}
+
+func (t *clientImpl) Shutdown() {
+	t.closed.Store(true)
+	t.forceClose(nil, types.ClientClosed)
 }
 
 func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {

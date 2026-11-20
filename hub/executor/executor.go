@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -107,7 +108,11 @@ func applyConfig(cfg *config.Config, force, activate bool) error {
 
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
-	updateProxies(cfg.Proxies, cfg.Providers)
+	previousProxies, previousProviders := tunnel.SwapProxies(cfg.Proxies, cfg.Providers)
+	var proxyCleanup error
+	if !activate {
+		proxyCleanup = config.ReleaseProxyState(previousProxies, previousProviders)
+	}
 	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
@@ -140,7 +145,7 @@ func applyConfig(cfg *config.Config, force, activate bool) error {
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
-	return listenerCleanup
+	return errors.Join(proxyCleanup, listenerCleanup)
 }
 
 func initInnerTcp() {
@@ -325,10 +330,6 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
 	resolver.DefaultHosts = resolver.NewHosts(tree)
-}
-
-func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
-	tunnel.UpdateProxies(proxies, providers)
 }
 
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {

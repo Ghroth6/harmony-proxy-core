@@ -143,6 +143,16 @@ func (c *HysteriaOption) Speed() (uint64, uint64, error) {
 	return up, down, nil
 }
 
+func (option HysteriaOption) EffectiveProtocol() string {
+	if option.ObfsProtocol != "" {
+		return option.ObfsProtocol
+	}
+	if option.Protocol != "" {
+		return option.Protocol
+	}
+	return DefaultProtocol
+}
+
 func NewHysteria(option HysteriaOption) (*Hysteria, error) {
 	clientTransport := &transport.ClientTransport{}
 	addr := net.JoinHostPort(option.Server, strconv.Itoa(option.Port))
@@ -189,12 +199,7 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
 		DisablePathMTUDiscovery:        option.DisableMTUDiscovery,
 		EnableDatagrams:                true,
 	}
-	if option.ObfsProtocol != "" {
-		option.Protocol = option.ObfsProtocol
-	}
-	if option.Protocol == "" {
-		option.Protocol = DefaultProtocol
-	}
+	option.Protocol = option.EffectiveProtocol()
 	if option.HopInterval == 0 {
 		option.HopInterval = DefaultHopInterval
 	}

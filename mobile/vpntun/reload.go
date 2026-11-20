@@ -65,6 +65,9 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	}
 	parsed, err := config.ParseRawConfig(raw)
 	if err != nil {
+		if errors.Is(err, config.ErrProxyRelease) {
+			e.closeErr = errors.Join(e.closeErr, err)
+		}
 		return stop("RUN_RELOAD_PARSE_FAILED")
 	}
 	if attempt.state.Load() != startPending {

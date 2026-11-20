@@ -158,6 +158,9 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	}
 	configuration, err := config.ParseRawConfig(raw)
 	if err != nil {
+		if errors.Is(err, config.ErrProxyRelease) {
+			e.closeErr = errors.Join(e.closeErr, err)
+		}
 		return e.failStart(device, "VPN_CONFIG_INVALID")
 	}
 	e.applied = true
