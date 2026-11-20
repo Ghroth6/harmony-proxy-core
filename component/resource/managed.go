@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/metacubex/mihomo/common/utils"
 	P "github.com/metacubex/mihomo/constant/provider"
 )
 
@@ -167,7 +166,7 @@ func (f *Fetcher[V]) refreshManaged(manual bool, challenge string, remember bool
 	m.sequence++
 	attempt := &managedAttempt{id: m.sequence, cancel: cancel}
 	m.active, m.state, m.code = attempt, "updating", ""
-	previous, digest := m.metadata, f.hash
+	previous := m.metadata
 	f.loadBufMutex.Unlock()
 
 	var next managedInput
@@ -177,7 +176,11 @@ func (f *Fetcher[V]) refreshManaged(manual bool, challenge string, remember bool
 	} else {
 		next = readManagedFile(f.vehicle.Path(), m.fileRoot)
 	}
-	unchanged := next.notModified || (digest.IsValid() && next.code == "" && digest.Equal(utils.MakeHash(next.body)))
+	var nextDigest string
+	if next.code == "" && !next.notModified {
+		nextDigest = cacheDigest(next.body)
+	}
+	unchanged := next.notModified || (nextDigest != "" && nextDigest == previous.Digest)
 	if !unchanged && next.code == "" && ctx.Err() == nil {
 		var err error
 		parse, err = f.parser(next.body)
@@ -200,6 +203,9 @@ func (f *Fetcher[V]) refreshManaged(manual bool, challenge string, remember bool
 	}
 	metadata := previous
 	metadata.CheckedAt = millis(now)
+	if !next.notModified {
+		metadata.Digest = nextDigest
+	}
 	if !unchanged {
 		metadata.UpdatedAt = millis(now)
 		if !next.modifiedAt.IsZero() {
@@ -215,11 +221,8 @@ func (f *Fetcher[V]) refreshManaged(manual bool, challenge string, remember bool
 	}
 	m.metadata = metadata
 	f.updatedAt = time.UnixMilli(metadata.UpdatedAt)
-	if !unchanged {
-		f.hash = utils.MakeHash(next.body)
-		if f.onUpdate != nil {
-			f.onUpdate(parse)
-		}
+	if !unchanged && f.onUpdate != nil {
+		f.onUpdate(parse)
 	}
 	m.paused, m.state, m.code, m.redirect = false, "updated", "", redirectChallenge{}
 	if unchanged {
@@ -267,7 +270,6 @@ func (f *Fetcher[V]) commitManaged(ctx context.Context, next managedInput, metad
 	// The exact record that publishes the bytes also consumes the verified
 	// pause or challenge. A newer control record still wins at reopen.
 	metadata.PolicyRevision = m.policyRevision
-	metadata.Digest = cacheDigest(body)
 	if err := writeManagedCache(ctx, m.cachePath, body, *metadata); err != nil {
 		return "RESOURCE_CACHE_WRITE_FAILED"
 	}
@@ -340,7 +342,7 @@ func (f *Fetcher[V]) restoreManagedCache() bool {
 	if f.ctx.Err() != nil {
 		return false
 	}
-	f.hash, f.updatedAt = utils.MakeHash(data), time.UnixMilli(metadata.UpdatedAt)
+	f.updatedAt = time.UnixMilli(metadata.UpdatedAt)
 	m.metadata, m.state = metadata, "cached"
 	lastCheck := f.updatedAt
 	if metadata.CheckedAt > metadata.UpdatedAt {

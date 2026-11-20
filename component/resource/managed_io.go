@@ -159,7 +159,6 @@ func cacheDigest(body []byte) string {
 // The validator and the original accepted body share a single commit. A
 // failure before rename leaves the existing cache and rule strategy intact.
 func writeManagedCache(ctx context.Context, path string, body []byte, metadata managedMetadata) error {
-	metadata.Digest = cacheDigest(body)
 	header, err := json.Marshal(metadata)
 	if err != nil {
 		return err
