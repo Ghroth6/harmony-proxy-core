@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/metacubex/gvisor/pkg/buffer"
 	"github.com/metacubex/gvisor/pkg/tcpip/header"
@@ -21,6 +24,8 @@ import (
 	"github.com/metacubex/mihomo/listener/sing_tun"
 	"github.com/metacubex/mihomo/log"
 	tun "github.com/metacubex/sing-tun"
+	M "github.com/metacubex/sing/common/metadata"
+	N "github.com/metacubex/sing/common/network"
 )
 
 type Options struct {
@@ -47,6 +52,9 @@ type Transport struct {
 	stack   tun.Stack
 	link    *channel.Endpoint
 	router  *admittedTunnel
+	handler *vpnPacketHandler
+	ipv4    bool
+	ipv6    bool
 	workers sync.WaitGroup
 	read    sync.Mutex
 	write   sync.Mutex
@@ -62,6 +70,55 @@ type openFailure struct {
 
 func (f *openFailure) Error() string { return errors.Join(f.cause, f.cleanup).Error() }
 func (f *openFailure) Unwrap() error { return f.cause }
+
+type vpnPacketHandler struct {
+	*sing_tun.ListenerHandler
+	mu          sync.Mutex
+	icmpRoutes  []tun.DirectRouteDestination
+	icmpClosing bool
+}
+
+func (h *vpnPacketHandler) PrepareConnection(network string, source M.Socksaddr, destination M.Socksaddr,
+	routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {
+	route, err := h.ListenerHandler.PrepareConnection(network, source, destination, routeContext, timeout)
+	if network != N.NetworkICMP {
+		return route, err
+	}
+	if err != nil {
+		// The stack treats an ordinary error with no route as permission to
+		// synthesize a reply. Only the handler's deliberate on-link/fake-IP
+		// decision may do that. An unavailable socket must drop the echo.
+		return nil, errors.Join(tun.ErrDrop, err)
+	}
+	if route == nil {
+		return nil, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.icmpClosing {
+		return nil, errors.Join(tun.ErrDrop, route.Close())
+	}
+	h.icmpRoutes = slices.DeleteFunc(h.icmpRoutes, func(active tun.DirectRouteDestination) bool { return active.IsClosed() })
+	h.icmpRoutes = append(h.icmpRoutes, route)
+	return route, nil
+}
+
+func (h *vpnPacketHandler) closeICMPRoutes() error {
+	h.mu.Lock()
+	h.icmpClosing = true
+	routes := h.icmpRoutes
+	h.icmpRoutes = nil
+	h.mu.Unlock()
+	var result error
+	for _, route := range routes {
+		if !route.IsClosed() {
+			if err := route.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				result = errors.Join(result, err)
+			}
+		}
+	}
+	return result
+}
 
 func parseOptions(options Options) (tun.Options, error) {
 	result := tun.Options{MTU: uint32(options.MTU)}
@@ -109,9 +166,11 @@ func Open(ctx context.Context, device PacketDevice, options Options, router C.Tu
 		vpnHandler.DnsAddrPorts = []netip.AddrPort{netip.AddrPortFrom(netip.IPv4Unspecified(), 53)}
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	t := &Transport{device: device, ctx: ctx, cancel: cancel, link: channel.New(128, stackOptions.MTU, ""), router: admitted}
+	packetHandler := &vpnPacketHandler{ListenerHandler: vpnHandler}
+	t := &Transport{device: device, ctx: ctx, cancel: cancel, link: channel.New(128, stackOptions.MTU, ""),
+		router: admitted, handler: packetHandler, ipv4: len(stackOptions.Inet4Address) != 0, ipv6: len(stackOptions.Inet6Address) != 0}
 	t.stack, err = tun.NewStack("gvisor", tun.StackOptions{
-		Context: ctx, Tun: t, TunOptions: stackOptions, Handler: vpnHandler, Logger: log.SingLogger,
+		Context: ctx, Tun: t, TunOptions: stackOptions, Handler: packetHandler, Logger: log.SingLogger,
 		UDPTimeout: sing.UDPTimeout, ICMPTimeout: sing.ICMPTimeout,
 	})
 	if err != nil {
@@ -143,9 +202,13 @@ func (t *Transport) readPackets(mtu int) {
 		}
 		switch packet[0] >> 4 {
 		case 4:
-			t.inject(packet[:n], false)
+			if t.ipv4 {
+				t.inject(packet[:n], false)
+			}
 		case 6:
-			t.inject(packet[:n], true)
+			if t.ipv6 {
+				t.inject(packet[:n], true)
+			}
 		}
 	}
 }
@@ -221,6 +284,7 @@ func (t *Transport) Close() error {
 		// Poll also checks cancellation periodically if the wake write fails.
 		_ = t.device.Wake()
 		t.workers.Wait()
+		icmpErr := t.handler.closeICMPRoutes()
 		var stackErr error
 		if t.stack != nil {
 			stackErr = t.stack.Close()
@@ -231,7 +295,7 @@ func (t *Transport) Close() error {
 		// Drain any access that entered before cancellation.
 		t.read.Lock()
 		t.write.Lock()
-		t.result = errors.Join(stackErr, t.device.Close())
+		t.result = errors.Join(icmpErr, stackErr, t.device.Close())
 		t.write.Unlock()
 		t.read.Unlock()
 	})
