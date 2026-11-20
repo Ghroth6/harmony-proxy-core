@@ -281,6 +281,8 @@ func (lb *LoadBalance) Proxies() []C.Proxy {
 	return lb.GetProxies(false)
 }
 
+func (lb *LoadBalance) HealthCheckURL() string { return lb.testUrl }
+
 func (lb *LoadBalance) Now() string {
 	return ""
 }

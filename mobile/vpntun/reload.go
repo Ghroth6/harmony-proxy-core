@@ -71,6 +71,12 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(parsed))
 		return stop("RUN_RELOAD_CANCELLED")
 	}
+	parsed.Profile.StoreSelected = false
+	if err := e.retireLocalHealthChecks(); err != nil {
+		e.closeErr = errors.Join(e.closeErr, err, profile.ReleaseParsed(parsed))
+		return stop("VPN_RELEASE_FAILED")
+	}
+	e.nodeGraph = &runNodes{configurationID: e.nodeGraph.configurationID, config: parsed}
 	if err := executor.ApplyConfigSuspended(parsed, true); err != nil {
 		e.closeErr = errors.Join(e.closeErr, err)
 		return stop("VPN_RELEASE_FAILED")
@@ -81,9 +87,11 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	if e.transport != nil && e.transport.Err() != nil {
 		return stop("VPN_TUN_IO_FAILED")
 	}
+	pruned := e.restoreNodePreferences()
 	if !attempt.state.CompareAndSwap(startPending, startCommitted) {
 		return stop("RUN_RELOAD_CANCELLED")
 	}
+	e.pruneNodePreferences(pruned)
 	if e.sessionMode != nil {
 		tunnel.SetMode(*e.sessionMode)
 	}
