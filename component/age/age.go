@@ -84,30 +84,42 @@ func VerityPublicKeys(publicKeys ...string) error {
 // DecryptBytes decrypt age armor format encrypted data
 // if not the age armor format, return original data
 func DecryptBytes(data []byte, secretKeys ...string) ([]byte, error) {
-	if !strings.HasPrefix(string(data), FileHeader) { // not age armor format
+	return decrypt(data, -1, secretKeys, globalSecretKeys)
+}
+
+// DecryptBytesScoped uses only the identities supplied for this operation.
+// A negative limit preserves the legacy unbounded reader for its existing callers.
+func DecryptBytesScoped(data []byte, limit int64, secretKeys ...string) ([]byte, error) {
+	return decrypt(data, limit, secretKeys)
+}
+
+func decrypt(data []byte, limit int64, groups ...[]string) ([]byte, error) {
+	if !bytes.HasPrefix(data, []byte(FileHeader)) {
 		return data, nil
 	}
 	var identities []age.Identity
-	for _, secretKey := range secretKeys {
-		identity, err := parseIdentities(secretKey)
-		if err != nil {
-			return nil, err
+	for _, keys := range groups {
+		for _, secretKey := range keys {
+			identity, err := parseIdentities(secretKey)
+			if err != nil {
+				return nil, err
+			}
+			identities = append(identities, identity...)
 		}
-		identities = append(identities, identity...)
-	}
-	for _, secretKey := range globalSecretKeys {
-		identity, err := parseIdentities(secretKey)
-		if err != nil {
-			return nil, err
-		}
-		identities = append(identities, identity...)
 	}
 
 	r, err := age.Decrypt(armor.NewReader(bytes.NewReader(data)), identities...)
 	if err != nil {
 		return nil, err
 	}
-	return io.ReadAll(r)
+	if limit < 0 {
+		return io.ReadAll(r)
+	}
+	plain, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err == nil && int64(len(plain)) > limit {
+		return nil, fmt.Errorf("decrypted content exceeds bound")
+	}
+	return plain, err
 }
 
 // EncryptBytes encrypt data with age armor format

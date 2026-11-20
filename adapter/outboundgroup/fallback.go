@@ -23,6 +23,8 @@ type Fallback struct {
 	expectedStatus string
 }
 
+func (f *Fallback) HealthCheckURL() string { return f.testUrl }
+
 func (f *Fallback) Now() string {
 	proxy := f.findAliveProxy(false)
 	return proxy.Name()

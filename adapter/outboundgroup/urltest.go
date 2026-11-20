@@ -29,6 +29,8 @@ type URLTest struct {
 	fastSingle     *singledo.Single[C.Proxy]
 }
 
+func (u *URLTest) HealthCheckURL() string { return u.testUrl }
+
 func (u *URLTest) Now() string {
 	return u.fast(false).Name()
 }

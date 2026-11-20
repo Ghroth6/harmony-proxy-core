@@ -118,6 +118,25 @@ func TestPrepareDefersTlsAdapterWithUpstreamFieldCasing(t *testing.T) {
 	}
 }
 
+func TestPrepareStaticAutomaticGroupsWithoutHealthRequests(t *testing.T) {
+	var requests atomic.Int32
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer endpoint.Close()
+	root := t.TempDir()
+	for _, kind := range []string{"url-test", "fallback", "load-balance"} {
+		input := []byte(fmt.Sprintf("proxy-groups:\n - {name: A, type: %s, proxies: [DIRECT, REJECT], url: %q}\nrules: ['MATCH,A']\n", kind, endpoint.URL))
+		if got := profile.Prepare(kind, input, root); got.State != "ready" || got.Code != "" {
+			t.Fatalf("%s did not reach scoped fixed parser: %+v", kind, got)
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("preparing static automatic groups made %d health requests", requests.Load())
+	}
+}
+
 func TestPrepareBaseOutboundProfilesThroughTheFixedParser(t *testing.T) {
 	const server = "    server: 127.0.0.1\n    port: 33887\n"
 	const userID = "    uuid: 064f7d13-9df6-42f8-897a-2e78c1b5c132\n"

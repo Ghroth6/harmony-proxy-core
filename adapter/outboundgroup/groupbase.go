@@ -120,6 +120,15 @@ func (gb *GroupBase) Touch() {
 }
 
 func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
+	proxies := gb.ListedProxies(touch)
+	if len(proxies) == 0 {
+		return []C.Proxy{gb.EmptyFallback()}
+	}
+	return proxies
+}
+
+// ListedProxies returns the members, before the empty-list fallback used for routing.
+func (gb *GroupBase) ListedProxies(touch bool) []C.Proxy {
 	providerVersions := make([]uint32, len(gb.providers))
 	for i, pd := range gb.providers {
 		if touch { // touch first
@@ -224,7 +233,7 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	}
 
 	if len(proxies) == 0 {
-		return []C.Proxy{gb.EmptyFallback()}
+		return nil
 	}
 
 	// only cache when proxies not empty
