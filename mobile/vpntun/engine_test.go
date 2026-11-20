@@ -28,7 +28,8 @@ func TestVpnNeedsProtectionAndReleasesItsRealListener(t *testing.T) {
 		t.Fatalf("install hook: %d", status)
 	}
 	engine := vpntun.NewEngine(&gate)
-	address := freeLocalAddress(t)
+	address, blocker := mixedPortFixture(t)
+	defer blocker.Close()
 	configuration := []byte(fmt.Sprintf("mode: rule\nport: %d\nrules:\n  - MATCH,DIRECT\n", address.Port))
 	options := vpntun.Options{MTU: 1500, Addresses: []string{"198.18.0.1/24"}, Home: home}
 	noProtection := &packetDevice{}
@@ -41,11 +42,6 @@ func TestVpnNeedsProtectionAndReleasesItsRealListener(t *testing.T) {
 			t.Fatalf("register protection: %d", status)
 		}
 	}
-	blocker, err := net.ListenUDP("udp4", &net.UDPAddr{IP: address.IP, Port: address.Port})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blocker.Close()
 	authorize(2)
 	partial := &packetDevice{}
 	withMixed := []byte(fmt.Sprintf("mode: rule\nmixed-port: %d\nrules:\n  - MATCH,DIRECT\n", address.Port))
@@ -165,15 +161,26 @@ func vpnTestHome(t *testing.T) string {
 	return ""
 }
 
-func freeLocalAddress(t *testing.T) *net.TCPAddr {
+func mixedPortFixture(t *testing.T) (*net.TCPAddr, *net.UDPConn) {
 	t.Helper()
-	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
+	host := net.IPv4(127, 0, 0, 1)
+	for attempt := 0; attempt < 8; attempt++ {
+		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: host})
+		if err != nil {
+			t.Fatal(err)
+		}
+		address := &net.TCPAddr{IP: host, Port: udp.LocalAddr().(*net.UDPAddr).Port}
+		tcp, err := net.ListenTCP("tcp4", address)
+		if err != nil {
+			_ = udp.Close()
+			continue
+		}
+		if err = tcp.Close(); err != nil {
+			_ = udp.Close()
+			t.Fatal(err)
+		}
+		return address, udp
 	}
-	address := listener.Addr().(*net.TCPAddr)
-	if err = listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return address
+	t.Fatal("no loopback port could be reserved for both TCP and UDP")
+	return nil, nil
 }
