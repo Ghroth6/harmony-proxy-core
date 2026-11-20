@@ -141,7 +141,9 @@ func FetchWithConsent(ctx context.Context, rawURL string, maxBytes int64, consen
 	if values := response.Header.Values("subscription-userinfo"); len(values) == 1 && len(values[0]) <= 4096 {
 		result.UserInfo = values[0]
 	}
-	result.UpdateInterval = response.Header.Get("profile-update-interval")
+	if values := response.Header.Values("profile-update-interval"); len(values) == 1 && len(values[0]) <= 32 {
+		result.UpdateInterval = values[0]
+	}
 	return result
 }
 
