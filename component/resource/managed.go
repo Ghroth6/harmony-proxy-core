@@ -26,17 +26,18 @@ type ManagedStatus struct {
 }
 
 type managedResource struct {
-	cachePath string
-	fileRoot  string
-	active    *managedAttempt
-	sequence  uint64
-	wake      chan struct{}
-	state     string
-	code      string
-	paused    bool
-	due       time.Time
-	metadata  managedMetadata
-	redirect  redirectChallenge
+	cachePath  string
+	fileRoot   string
+	policyPath string
+	active     *managedAttempt
+	sequence   uint64
+	wake       chan struct{}
+	state      string
+	code       string
+	paused     bool
+	due        time.Time
+	metadata   managedMetadata
+	redirect   redirectChallenge
 }
 
 type managedAttempt struct {
@@ -47,13 +48,24 @@ type managedAttempt struct {
 // EnableManaged opts a provider into request cancellation, validated cache
 // adoption and redirect consent. Configure it before the provider is loaded.
 func (f *Fetcher[V]) EnableManaged(owner context.Context, httpCachePath, fileRoot string) {
+	policyPath := ""
+	if httpCachePath != "" {
+		policyPath = httpCachePath + ".policy"
+	}
+	f.EnableManagedWithPolicy(owner, httpCachePath, fileRoot, policyPath)
+}
+
+// EnableManagedWithPolicy uses a source-specific control record even for file
+// resources that do not publish an HTTP cache.
+func (f *Fetcher[V]) EnableManagedWithPolicy(owner context.Context, httpCachePath, fileRoot, policyPath string) {
 	f.ctxCancel()
 	f.ctx, f.ctxCancel = context.WithCancel(owner)
 	f.managed = &managedResource{
-		cachePath: httpCachePath,
-		fileRoot:  fileRoot,
-		state:     "not-loaded",
-		wake:      make(chan struct{}, 1),
+		cachePath:  httpCachePath,
+		fileRoot:   fileRoot,
+		policyPath: policyPath,
+		state:      "not-loaded",
+		wake:       make(chan struct{}, 1),
 	}
 }
 
@@ -87,9 +99,35 @@ func (f *Fetcher[V]) CancelManaged(expected uint64) (ManagedStatus, string) {
 		return f.managedStatusLocked(), "RESOURCE_NO_ACTIVE_TRANSFER"
 	}
 	m.active.cancel()
+	return f.pauseManagedLocked()
+}
+
+func (f *Fetcher[V]) AbortManaged(challenge string) (ManagedStatus, string) {
+	f.loadBufMutex.Lock()
+	defer f.loadBufMutex.Unlock()
+	m := f.managed
+	switch {
+	case f.ctx.Err() != nil:
+		return f.managedStatusLocked(), "RESOURCE_NOT_RUNNING"
+	case m.active != nil:
+		return f.managedStatusLocked(), "RESOURCE_BUSY"
+	case challenge == "" || challenge != m.redirect.id:
+		return f.managedStatusLocked(), "RESOURCE_CONSENT_STALE"
+	default:
+		m.redirect = redirectChallenge{}
+		return f.pauseManagedLocked()
+	}
+}
+
+func (f *Fetcher[V]) pauseManagedLocked() (ManagedStatus, string) {
+	m := f.managed
 	m.paused, m.state, m.code = true, "paused", "RESOURCE_CANCELLED"
 	m.due = time.Time{}
 	m.notify()
+	if err := m.persistPolicy(true, m.redirect); err != nil {
+		m.code = "RESOURCE_POLICY_WRITE_FAILED"
+		return f.managedStatusLocked(), m.code
+	}
 	return f.managedStatusLocked(), ""
 }
 
@@ -175,6 +213,12 @@ func (f *Fetcher[V]) refreshManaged(manual bool, challenge string, remember bool
 			return f.managedFailureLocked(managedInput{code: "RESOURCE_CACHE_WRITE_FAILED"}, now)
 		}
 	}
+	if m.paused || m.redirect.id != "" {
+		if err := m.persistPolicy(false, redirectChallenge{}); err != nil {
+			m.metadata.CheckedAt = millis(now)
+			return f.managedFailureLocked(managedInput{code: "RESOURCE_POLICY_WRITE_FAILED"}, now)
+		}
+	}
 	m.metadata = metadata
 	f.updatedAt = time.UnixMilli(metadata.UpdatedAt)
 	if !unchanged {
@@ -199,6 +243,10 @@ func (f *Fetcher[V]) managedFailureLocked(next managedInput, now time.Time) (Man
 	case next.redirect.id != "":
 		m.state, m.redirect = "confirmation-required", next.redirect
 		m.due = time.Time{}
+		if err := m.persistPolicy(m.paused, m.redirect); err != nil {
+			m.code = "RESOURCE_POLICY_WRITE_FAILED"
+			return f.managedStatusLocked(), m.code
+		}
 	case m.paused:
 		m.state = "paused"
 	default:
@@ -221,7 +269,9 @@ func (f *Fetcher[V]) planManagedLocked(now time.Time, wait time.Duration) {
 
 func (f *Fetcher[V]) initialManaged() error {
 	var code string
-	if !f.restoreManagedCache() {
+	cached := f.restoreManagedCache()
+	f.restoreManagedPolicy()
+	if !cached {
 		_, code = f.refreshManaged(false, "", false)
 	}
 	if f.vehicle.Type() == P.File && f.ctx.Err() == nil {

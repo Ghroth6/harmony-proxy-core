@@ -163,6 +163,19 @@ func writeManagedCache(ctx context.Context, path string, body []byte, metadata m
 	if err != nil {
 		return err
 	}
+	return writeManagedAtomic(ctx, path, func(file *os.File) error {
+		if err := binary.Write(file, binary.BigEndian, uint32(len(header))); err != nil {
+			return err
+		}
+		if _, err := file.Write(header); err != nil {
+			return err
+		}
+		_, err := file.Write(body)
+		return err
+	})
+}
+
+func writeManagedAtomic(ctx context.Context, path string, write func(file *os.File) error) error {
 	directory := filepath.Dir(path)
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return err
@@ -173,13 +186,7 @@ func writeManagedCache(ctx context.Context, path string, body []byte, metadata m
 	}
 	defer os.Remove(file.Name())
 	defer file.Close()
-	if err := binary.Write(file, binary.BigEndian, uint32(len(header))); err != nil {
-		return err
-	}
-	if _, err := file.Write(header); err != nil {
-		return err
-	}
-	if _, err := file.Write(body); err != nil {
+	if err := write(file); err != nil {
 		return err
 	}
 	if err := file.Sync(); err != nil {
