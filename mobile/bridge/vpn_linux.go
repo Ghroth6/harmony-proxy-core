@@ -87,3 +87,19 @@ func cb_vpn_query_v1(generation C.uint64_t, output **C.uint8_t, outputSize *C.ui
 	}
 	return writeReceipt(mobileVpn.Query(uint64(generation)), output, outputSize)
 }
+
+//export cb_run_reload_v1
+func cb_run_reload_v1(generation, expectedRevision C.uint64_t, configuration *C.uint8_t, configurationSize C.uint32_t,
+	output **C.uint8_t, outputSize *C.uint32_t) C.int32_t {
+	if !clearVpnOutput(output, outputSize) {
+		return 1
+	}
+	id := uint64(generation)
+	if configuration == nil || configurationSize == 0 || configurationSize > validation.MaxInputBytes {
+		return writeReceipt(vpntun.ReloadReceipt{Snapshot: vpntun.Snapshot{
+			Generation: id, State: "absent", Code: "RUN_RELOAD_ARGUMENTS",
+		}}, output, outputSize)
+	}
+	input := C.GoBytes(unsafe.Pointer(configuration), C.int(configurationSize))
+	return writeReceipt(mobileVpn.Reload(id, uint64(expectedRevision), input), output, outputSize)
+}

@@ -9,10 +9,10 @@ import (
 	RC "github.com/metacubex/mihomo/rules/common"
 )
 
-// deferReason describes which upstream parse paths still need an isolated
+// ParseDeferral describes which upstream parse paths still need an isolated
 // resource or owned-worker contract. Those inputs remain valid candidates for
 // later preparation and must not be classified as invalid here.
-func deferReason(raw *config.RawConfig) string {
+func ParseDeferral(raw *config.RawConfig) string {
 	if len(raw.ProxyProvider) != 0 || len(raw.RuleProvider) != 0 {
 		return "PROFILE_RESOURCE_DEFERRED"
 	}

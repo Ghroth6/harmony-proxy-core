@@ -46,16 +46,19 @@ type startup struct {
 // Engine serializes ownership of the process-wide Mihomo configuration.
 // Use one Engine per library process.
 type Engine struct {
-	mu           sync.Mutex
-	protected    *protection.Gate
-	home         string
-	last         Snapshot
-	transport    *Transport
-	applied      bool
-	closeErr     error
-	requests     subscriptionRequests
-	networkLease *network.Lease
-	startup      atomic.Pointer[startup]
+	mu              sync.Mutex
+	protected       *protection.Gate
+	home            string
+	last            Snapshot
+	transport       *Transport
+	applied         bool
+	closeErr        error
+	requests        subscriptionRequests
+	networkLease    *network.Lease
+	profileRevision uint64
+	// One activation fence survives for the run so Stop can reject any later
+	// replacement even while it waits for the engine mutex.
+	startup atomic.Pointer[startup]
 }
 
 func NewEngine(gate *protection.Gate) *Engine {
@@ -98,9 +101,9 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 		return rejectDevice(generation, device, "VPN_RUN_BUSY")
 	}
 	e.last = Snapshot{Generation: generation, State: "stopped"}
+	e.profileRevision = 0
 	attempt := &startup{generation: generation}
 	e.startup.Store(attempt)
-	defer e.startup.Store(nil)
 	vpn := device != nil
 	if !profile.EnterRuntime() {
 		return e.failStart(device, "VPN_PREPARATION_PROCESS")
@@ -179,6 +182,7 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 		return e.stopLocked("VPN_START_CANCELLED")
 	}
 	tunnel.OnRunning()
+	e.profileRevision = 1
 	e.last = Snapshot{Generation: generation, State: "running"}
 	return e.last
 }
@@ -220,8 +224,8 @@ func (e *Engine) failStart(device PacketDevice, code string) Snapshot {
 
 func (e *Engine) Stop(generation uint64) Snapshot {
 	if attempt := e.startup.Load(); attempt != nil && attempt.generation == generation &&
-		attempt.state.CompareAndSwap(startPending, startCancelled) {
-		// Close fresh physical socket admission while upstream apply unwinds.
+		attempt.state.Swap(startCancelled) == startPending {
+		// Close fresh physical socket admission while startup or reload unwinds.
 		_ = e.protected.Unregister(generation)
 	}
 	e.mu.Lock()
@@ -233,6 +237,9 @@ func (e *Engine) Stop(generation uint64) Snapshot {
 }
 
 func (e *Engine) stopLocked(code string) Snapshot {
+	if attempt := e.startup.Load(); attempt != nil {
+		attempt.state.Store(startCancelled)
+	}
 	if e.applied {
 		tunnel.OnSuspend()
 	}

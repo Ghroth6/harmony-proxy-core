@@ -1,0 +1,83 @@
+//go:build with_gvisor
+
+package vpntun_test
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/metacubex/mihomo/mobile/network"
+	"github.com/metacubex/mihomo/mobile/protection"
+	"github.com/metacubex/mihomo/mobile/vpntun"
+)
+
+func TestReloadAdoptsRealBindingsInTheSameVpnAndStopsOnBindFailure(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	var gate protection.Gate
+	if code := gate.InstallDialerHook(); code != protection.Success {
+		t.Fatalf("install hook: %d", code)
+	}
+	if code := gate.Register(1, func(_, _ uint64, _ uintptr) int32 { return protection.Success }); code != protection.Success {
+		t.Fatalf("register protection: %d", code)
+	}
+	engine := vpntun.NewEngine(&gate)
+	t.Cleanup(func() { engine.Stop(1) })
+	publishTestNetwork(t, 1)
+	device := &packetDevice{}
+	old, oldUDP := mixedPortFixture(t)
+	defer oldUDP.Close()
+	next, nextUDP := mixedPortFixture(t)
+	defer nextUDP.Close()
+	blocked, blockedUDP := mixedPortFixture(t)
+	defer blockedUDP.Close()
+	occupied, err := net.ListenTCP("tcp4", blocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, "same VPN after reload")
+	}))
+	defer source.Close()
+	configuration := func(port int) []byte {
+		return []byte(fmt.Sprintf("mode: rule\nport: %d\nrules: ['MATCH,DIRECT']\n", port))
+	}
+	options := vpntun.Options{Home: home, NetworkGeneration: 1, MTU: 1500, Addresses: []string{"198.18.0.1/24"}}
+	if started := engine.Start(1, device, configuration(old.Port), options); started.State != "running" {
+		t.Fatalf("start: %+v", started)
+	}
+	queryProxy(t, "http", old, source.URL, "same VPN after reload")
+	if rejected := engine.Reload(1, 7, configuration(next.Port)); rejected.Applied || rejected.State != "running" ||
+		rejected.Code != "RUN_RELOAD_REVISION_MISMATCH" || rejected.ProfileRevision != 1 {
+		t.Fatalf("obsolete reload changed the live run: %+v", rejected)
+	}
+	uncheckable := []byte("proxy-providers:\n  dynamic:\n    type: http\n    url: https://fixture.invalid/providers\n")
+	if refused := engine.Reload(1, 1, uncheckable); refused.Applied || refused.State != "running" || refused.Code != "PROFILE_RESOURCE_DEFERRED" {
+		t.Fatalf("uncheckable input was applied: %+v", refused)
+	}
+	queryProxy(t, "http", old, source.URL, "same VPN after reload")
+	if applied := engine.Reload(1, 1, configuration(next.Port)); !applied.Applied || applied.Generation != 1 ||
+		applied.State != "running" || applied.ProfileRevision != 2 || device.closed.Load() != 0 || !gate.Ready(1) {
+		t.Fatalf("reload replaced resources or did not prove adoption: %+v", applied)
+	}
+	if status := network.Submit("still-busy", testNetworkBytes(2)); status.Category != "busy" {
+		t.Fatalf("reload lost the accepted platform network: %+v", status)
+	}
+	queryProxy(t, "http", next, source.URL, "same VPN after reload")
+	assertPortReusable(t, old)
+
+	if failed := engine.Reload(1, 2, configuration(blocked.Port)); failed.Applied || failed.State != "stopped" ||
+		failed.Code != "RUN_RELOAD_LISTENER_NOT_READY" || device.closed.Load() != 1 {
+		t.Fatalf("actual bind failure did not stop the run: %+v", failed)
+	}
+	assertPortReusable(t, next)
+	if late := engine.Reload(1, 2, configuration(old.Port)); late.Applied || engine.Query(1).State != "stopped" {
+		t.Fatalf("late reload restarted a stopped generation: %+v", late)
+	}
+}

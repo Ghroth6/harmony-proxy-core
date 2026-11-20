@@ -1,0 +1,84 @@
+//go:build with_gvisor
+
+package vpntun
+
+import (
+	"errors"
+
+	"github.com/metacubex/mihomo/config"
+	"github.com/metacubex/mihomo/hub/executor"
+	"github.com/metacubex/mihomo/mobile/profile"
+	"github.com/metacubex/mihomo/tunnel"
+)
+
+const maxProfileRevision = 1<<53 - 1
+
+type ReloadReceipt struct {
+	Snapshot
+	ProfileRevision uint64 `json:"profileRevision"`
+	Applied         bool   `json:"applied"`
+}
+
+// Reload applies the replacement through the same listener and tunnel engine
+// as Start. It retains the run's platform TUN, protection and network lease.
+func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) ReloadReceipt {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if generation == 0 || generation != e.last.Generation {
+		return ReloadReceipt{Snapshot: Snapshot{Generation: generation, State: "absent", Code: "RUN_RELOAD_NOT_RUNNING"}}
+	}
+	reject := func(code string) ReloadReceipt {
+		snapshot := e.last
+		snapshot.Code = code
+		return ReloadReceipt{Snapshot: snapshot, ProfileRevision: e.profileRevision}
+	}
+	stop := func(code string) ReloadReceipt {
+		return ReloadReceipt{Snapshot: e.stopLocked(code), ProfileRevision: e.profileRevision}
+	}
+	if e.last.State != "running" {
+		return reject("RUN_RELOAD_NOT_RUNNING")
+	}
+	if expectedRevision == 0 || expectedRevision >= maxProfileRevision || expectedRevision != e.profileRevision {
+		return reject("RUN_RELOAD_REVISION_MISMATCH")
+	}
+	raw, err := profile.DecodeRuntime(input)
+	if err != nil {
+		return reject("RUN_RELOAD_CONFIG_INVALID")
+	}
+	if code := profile.ParseDeferral(raw); code != "" {
+		return reject(code)
+	}
+	if e.transport == nil && !requestsExplicitListener(raw) {
+		return reject("PROXY_NO_USABLE_ENTRY")
+	}
+	attempt := e.startup.Load()
+	if !attempt.state.CompareAndSwap(startCommitted, startPending) {
+		return reject("RUN_RELOAD_CANCELLED")
+	}
+	tunnel.OnSuspend()
+	e.requests.stop()
+	if attempt.state.Load() != startPending {
+		return stop("RUN_RELOAD_CANCELLED")
+	}
+	parsed, err := config.ParseRawConfig(raw)
+	if err != nil {
+		return stop("RUN_RELOAD_PARSE_FAILED")
+	}
+	if attempt.state.Load() != startPending {
+		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(parsed))
+		return stop("RUN_RELOAD_CANCELLED")
+	}
+	executor.ApplyConfigSuspended(parsed, true)
+	if !bindingsReady(parsed) {
+		return stop("RUN_RELOAD_LISTENER_NOT_READY")
+	}
+	if e.transport != nil && e.transport.Err() != nil {
+		return stop("VPN_TUN_IO_FAILED")
+	}
+	if !attempt.state.CompareAndSwap(startPending, startCommitted) {
+		return stop("RUN_RELOAD_CANCELLED")
+	}
+	tunnel.OnRunning()
+	e.profileRevision++
+	return ReloadReceipt{Snapshot: e.last, ProfileRevision: e.profileRevision, Applied: true}
+}

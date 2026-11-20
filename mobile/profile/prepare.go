@@ -62,7 +62,7 @@ func Prepare(operationID string, input []byte, preparationRoot string) (receipt 
 		}
 		return receipt
 	}
-	if code := deferReason(raw); code != "" {
+	if code := ParseDeferral(raw); code != "" {
 		receipt.State, receipt.Code = "deferred", code
 		return receipt
 	}
@@ -95,7 +95,7 @@ func Prepare(operationID string, input []byte, preparationRoot string) (receipt 
 		receipt.State, receipt.Code = "invalid", "PROFILE_PARSE_INVALID"
 		return receipt
 	}
-	if closeParsed(parsed) != nil {
+	if ReleaseParsed(parsed) != nil {
 		receipt.State, receipt.Code = "failure", "PROFILE_CLEANUP_FAILED"
 		return receipt
 	}
@@ -103,7 +103,8 @@ func Prepare(operationID string, input []byte, preparationRoot string) (receipt 
 	return receipt
 }
 
-func closeParsed(parsed *config.Config) error {
+// ReleaseParsed releases a parsed candidate that has not been applied.
+func ReleaseParsed(parsed *config.Config) error {
 	var err error
 	for _, provider := range parsed.Providers {
 		if closer, ok := provider.(io.Closer); ok {

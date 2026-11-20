@@ -26,6 +26,12 @@ int32_t cb_proxy_start_v1(uint64_t generation,
 // Stop and query address the shared process run in either mode.
 int32_t cb_vpn_stop_v1(uint64_t generation, uint8_t **output, uint32_t *output_size);
 int32_t cb_vpn_query_v1(uint64_t generation, uint8_t **output, uint32_t *output_size);
+// Same-run replacement for either mode. The first running configuration has
+// profile revision 1. Only an applied receipt advances the revision. A
+// pre-load refusal leaves the run intact. Failure during load or binding stops
+// it and reports cleanup. The caller releases the receipt with cb_free_v1.
+int32_t cb_run_reload_v1(uint64_t generation, uint64_t expected_profile_revision,
+    uint8_t *configuration, uint32_t configuration_size, uint8_t **output, uint32_t *output_size);
 
 #ifdef __cplusplus
 }
