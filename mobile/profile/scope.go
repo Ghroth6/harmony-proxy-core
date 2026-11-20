@@ -15,10 +15,10 @@ import (
 // resource or owned-worker contract. Those inputs remain valid candidates for
 // later preparation and must not be classified as invalid here.
 func ParseDeferral(raw *config.RawConfig) string {
-	if len(raw.ProxyProvider) != 0 || len(raw.RuleProvider) != 0 {
+	if len(raw.ProxyProvider) != 0 || RuleResourceDeferral(raw) != "" {
 		return "PROFILE_RESOURCE_DEFERRED"
 	}
-	if resourceRules(raw.Rule) {
+	if resourceRulesWithProviders(raw.Rule, raw.RuleProvider) {
 		return "PROFILE_RESOURCE_DEFERRED"
 	}
 	for _, rules := range raw.SubRules {
@@ -200,10 +200,16 @@ func resourceDNS(raw *config.RawConfig) bool {
 }
 
 func resourceRules(rules []string) bool {
+	return resourceRulesWithProviders(rules, nil)
+}
+
+func resourceRulesWithProviders(rules []string, providers map[string]map[string]any) bool {
 	for _, rule := range rules {
-		kind, _, _, _ := RC.ParseRulePayload(rule, true)
-		switch kind {
-		case "GEOSITE", "GEOIP", "SRC-GEOIP", "IP-ASN", "SRC-IP-ASN", "AND", "OR", "NOT", "SUB-RULE", "RULE-SET":
+		kind, payload, _, _ := RC.ParseRulePayload(rule, true)
+		if kind == "RULE-SET" && providers[payload] != nil {
+			continue
+		}
+		if config.RuleRequiresResource(kind) {
 			return true
 		}
 	}

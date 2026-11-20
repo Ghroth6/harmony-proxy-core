@@ -64,6 +64,7 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	}
 	tunnel.OnSuspend()
 	e.requests.stop()
+	e.closeErr = errors.Join(e.closeErr, e.releaseRuleResources())
 	if attempt.state.Load() != startPending {
 		return stop("RUN_RELOAD_CANCELLED")
 	}
@@ -80,6 +81,10 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 		return stop("RUN_RELOAD_CANCELLED")
 	}
 	parsed.Profile.StoreSelected = false
+	if !e.installRuleResources(generation, e.nodeGraph.configurationID, raw, parsed) {
+		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(parsed))
+		return stop("PROFILE_RULE_RESOURCE_OWNER_INVALID")
+	}
 	e.nodeGraph = &runNodes{configurationID: e.nodeGraph.configurationID, config: parsed}
 	if err := executor.ApplyConfigSuspended(parsed, true); err != nil {
 		e.closeErr = errors.Join(e.closeErr, err)
