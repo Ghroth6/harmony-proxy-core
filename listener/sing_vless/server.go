@@ -38,7 +38,7 @@ type Listener struct {
 	decryption *encryption.ServerInstance
 }
 
-func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (sl *Listener, err error) {
+func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-VLESS"),
@@ -67,19 +67,16 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			return it.Flow
 		}))
 
-	sl = &Listener{config: config, service: service}
+	sl := &Listener{config: config, service: service}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
 
 	sl.decryption, err = encryption.NewServer(config.Decryption)
 	if err != nil {
 		return nil, err
-	}
-	if sl.decryption != nil {
-		decryption := sl.decryption
-		defer func() { // decryption must be closed to avoid the goroutine leak
-			if err != nil {
-				_ = decryption.Close()
-			}
-		}()
 	}
 
 	httpServer := http.Server{

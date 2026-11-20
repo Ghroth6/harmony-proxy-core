@@ -42,14 +42,19 @@ type Listener struct {
 
 var _listener *Listener
 
-func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (sl *Listener, err error) {
+func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
+	var sl *Listener
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-VMESS"),
 			inbound.WithSpecialRules(""),
 		}
 		defer func() {
-			_listener = sl
+			if err != nil {
+				_listener = nil
+			} else {
+				_listener = sl
+			}
 		}()
 	}
 	h, err := sing.NewListenerHandler(sing.ListenerConfig{
@@ -91,6 +96,11 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 	}
 
 	sl = &Listener{false, config, nil, service}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
 
 	httpServer := http.Server{
 		IdleTimeout: 30 * time.Second,

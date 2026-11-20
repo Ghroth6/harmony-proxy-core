@@ -1,11 +1,14 @@
 package inbound
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/utils"
@@ -18,6 +21,8 @@ type Base struct {
 	specialRules string
 	listenAddr   netip.Addr
 	ports        utils.IntRanges[uint16]
+	bindMu       sync.Mutex
+	bound        []io.Closer
 }
 
 func NewBase(options *BaseOption) (*Base, error) {
@@ -84,7 +89,51 @@ func (b *Base) Additions() []inbound.Addition {
 }
 
 func (b *Base) ListenConfig() C.InboundListenConfig {
-	return b.config.ListenConfig()
+	return &observedListenConfig{InboundListenConfig: b.config.ListenConfig(), owner: b}
+}
+
+// TrackBindings observes successful socket acquisitions during one Listen call.
+// The raw sockets keep their original types for the upstream protocol handlers.
+func (b *Base) TrackBindings() func() []io.Closer {
+	b.bindMu.Lock()
+	b.bound = make([]io.Closer, 0)
+	b.bindMu.Unlock()
+	return func() []io.Closer {
+		b.bindMu.Lock()
+		defer b.bindMu.Unlock()
+		sockets := b.bound
+		b.bound = nil
+		return sockets
+	}
+}
+
+type observedListenConfig struct {
+	C.InboundListenConfig
+	owner *Base
+}
+
+func (c *observedListenConfig) Listen(ctx context.Context, network, address string) (net.Listener, error) {
+	socket, err := c.InboundListenConfig.Listen(ctx, network, address)
+	if err == nil {
+		c.record(socket)
+	}
+	return socket, err
+}
+
+func (c *observedListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	socket, err := c.InboundListenConfig.ListenPacket(ctx, network, address)
+	if err == nil {
+		c.record(socket)
+	}
+	return socket, err
+}
+
+func (c *observedListenConfig) record(socket io.Closer) {
+	c.owner.bindMu.Lock()
+	defer c.owner.bindMu.Unlock()
+	if c.owner.bound != nil {
+		c.owner.bound = append(c.owner.bound, socket)
+	}
 }
 
 var _ C.InboundListener = (*Base)(nil)

@@ -92,7 +92,7 @@ func (o VlessOption) Equal(config C.InboundConfig) bool {
 type Vless struct {
 	*Base
 	config *VlessOption
-	l      C.MultiAddrListener
+	l      *sing_vless.Listener
 	vs     LC.VlessServer
 }
 

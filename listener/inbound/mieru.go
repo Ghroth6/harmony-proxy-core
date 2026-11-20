@@ -1,6 +1,7 @@
 package inbound
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 
@@ -37,7 +38,7 @@ func NewMieru(option *MieruOption) (*Mieru, error) {
 		return nil, err
 	}
 
-	config, err := buildMieruServerConfig(option, base.ports)
+	config, err := buildMieruServerConfig(option, base.ports, base.ListenConfig())
 	if err != nil {
 		return nil, fmt.Errorf("failed to build mieru server config: %w", err)
 	}
@@ -63,7 +64,7 @@ func (m *Mieru) Listen(tunnel C.Tunnel) error {
 
 	if !m.server.IsRunning() {
 		if err := m.server.Start(); err != nil {
-			return fmt.Errorf("failed to start mieru server: %w", err)
+			return fmt.Errorf("failed to start mieru server: %w", errors.Join(err, m.server.Stop()))
 		}
 	}
 
@@ -109,7 +110,7 @@ func (o MieruOption) Equal(config C.InboundConfig) bool {
 	return optionToString(o) == optionToString(config)
 }
 
-func buildMieruServerConfig(option *MieruOption, ports utils.IntRanges[uint16]) (*mieruserver.ServerConfig, error) {
+func buildMieruServerConfig(option *MieruOption, ports utils.IntRanges[uint16], lc C.InboundListenConfig) (*mieruserver.ServerConfig, error) {
 	if err := validateMieruOption(option); err != nil {
 		return nil, fmt.Errorf("failed to validate mieru option: %w", err)
 	}
@@ -153,7 +154,6 @@ func buildMieruServerConfig(option *MieruOption, ports utils.IntRanges[uint16]) 
 			UserHintIsMandatory: proto.Bool(true),
 		}
 	}
-	lc := option.ListenConfig()
 	return &mieruserver.ServerConfig{
 		Config: &mierupb.ServerConfig{
 			ListenIPAddress:  proto.String(option.Listen),

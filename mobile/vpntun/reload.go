@@ -42,6 +42,9 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 		return reject("RUN_RELOAD_REVISION_MISMATCH")
 	}
 	raw, err := profile.DecodeRuntime(input)
+	if errors.Is(err, profile.ErrTransparentListener) {
+		return reject("VPN_TRANSPARENT_LISTENER_UNSUPPORTED")
+	}
 	if err != nil {
 		return reject("RUN_RELOAD_CONFIG_INVALID")
 	}
@@ -68,7 +71,10 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(parsed))
 		return stop("RUN_RELOAD_CANCELLED")
 	}
-	executor.ApplyConfigSuspended(parsed, true)
+	if err := executor.ApplyConfigSuspended(parsed, true); err != nil {
+		e.closeErr = errors.Join(e.closeErr, err)
+		return stop("VPN_RELEASE_FAILED")
+	}
 	if !bindingsReady(parsed) {
 		return stop("RUN_RELOAD_LISTENER_NOT_READY")
 	}
