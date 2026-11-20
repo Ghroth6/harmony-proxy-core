@@ -35,7 +35,7 @@ type Listener struct {
 	servers      []*shadowquic.Server
 }
 
-func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
+func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
 	if strings.TrimSpace(config.JLSUpstream.Addr) == "" {
 		return nil, errors.New("shadowquic: jls-upstream.addr is required")
 	}
@@ -165,6 +165,11 @@ func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, 
 	}
 
 	sl := &Listener{config: config}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr = strings.TrimSpace(addr)
 		if addr == "" {

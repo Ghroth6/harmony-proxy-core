@@ -158,7 +158,10 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 		return e.failStart(device, "VPN_CONFIG_INVALID")
 	}
 	e.applied = true
-	executor.ApplyConfigSuspended(configuration, true)
+	if err := executor.ApplyConfigSuspended(configuration, true); err != nil {
+		e.closeErr = errors.Join(e.closeErr, err)
+		return e.failStart(device, "VPN_RELEASE_FAILED")
+	}
 	if attempt.state.Load() == startCancelled {
 		return e.failStart(device, "VPN_START_CANCELLED")
 	}
@@ -217,7 +220,7 @@ func rejectDevice(generation uint64, device PacketDevice, code string) Snapshot 
 func (e *Engine) failStart(device PacketDevice, code string) Snapshot {
 	e.last = rejectDevice(e.last.Generation, device, code)
 	if e.last.State == "cleanup-failed" {
-		e.closeErr = errors.New("VPN descriptor release failed")
+		e.closeErr = errors.Join(e.closeErr, errors.New("VPN descriptor release failed"))
 	}
 	return e.stopLocked(e.last.Code)
 }
@@ -256,9 +259,9 @@ func (e *Engine) stopLocked(code string) Snapshot {
 		})
 		defaults, err := config.Parse(nil)
 		if err == nil {
-			executor.ApplyConfigSuspended(defaults, true)
+			err = executor.ApplyConfigSuspended(defaults, true)
 			if !bindingsReady(defaults) {
-				err = errors.New("VPN reset did not release listeners")
+				err = errors.Join(err, errors.New("VPN reset did not release listeners"))
 			}
 		}
 		e.closeErr = errors.Join(e.closeErr, err)

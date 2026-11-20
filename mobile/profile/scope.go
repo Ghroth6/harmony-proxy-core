@@ -29,9 +29,6 @@ func ParseDeferral(raw *config.RawConfig) string {
 		resourceNames(raw.Sniffer.SkipSrcAddress) || resourceNames(raw.Sniffer.SkipDstAddress) {
 		return "PROFILE_RESOURCE_DEFERRED"
 	}
-	if len(raw.Listeners) != 0 {
-		return "PROFILE_ADAPTER_DEFERRED"
-	}
 	for _, proxy := range raw.Proxy {
 		switch proxy["type"] {
 		case "direct", "dns", "reject", "rematch":

@@ -28,6 +28,12 @@ The same [run API](include/cb_vpn.h) starts a pure proxy with `cb_proxy_start_v1
 
 The same-run `cb_run_reload_v1` checks the generation and expected applied profile revision. It starts at revision 1 and advances only after the replacement has been applied and its required listeners have actually bound. Preparation-scope refusal leaves the original configuration active. An accepted reload uses the existing descriptor, socket admission and network lease. It suspends new ingress, settles outstanding subscription transfers, and uses the fixed Mihomo executor. Failure during actual parsing or binding stops that generation without reapplying the old profile. Stop can withdraw activation while reload is pending. The reply separates state and applied revision from the caller's independent saved-file result.
 
+### Named listeners
+
+Mobile preprocessing filters the three named transparent types `tun`, `redir` and `tproxy`. Explicit top-level `redir-port`, `tproxy-port` or iptables activation returns an unsupported-input code. The preparation process parses the retained definitions in memory. Certificates, listeners and protocol workers are created or acquired at runtime.
+
+The mobile executor checks the actual socket acquisitions of each required named entry. A failed bind closes the entry's partial sockets and stops the run before it becomes ready. Stop also reports a release failure when a named listener's close fails. The [BC-11 host matrix](vpntun/named_test.go) checks all 20 fixed types. It observes filtering for three and checks loopback binds, conflicting second ports and rebinding for the 17 retained types. Separate requests exercise named HTTP and SOCKS forwarding. Target-system binding and peer interoperability have their own evidence.
+
 ## Initial platform network
 
 The [network snapshot ABI](include/cb_network.h) accepts a complete non-VPN observation with a monotonic generation, underlying network ID, interface details and DNS endpoints. Startup takes a lease on the exact observed online generation. Snapshot replacement returns busy while the run holds that lease, including when cleanup is unresolved. Live network changes have a separate lifecycle contract.

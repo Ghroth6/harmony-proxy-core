@@ -3,6 +3,7 @@ package trusttunnel
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -12,7 +13,6 @@ import (
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/quic-go/http3"
-	"github.com/metacubex/sing/common"
 	"github.com/metacubex/sing/common/auth"
 	"github.com/metacubex/sing/common/buf"
 	"github.com/metacubex/sing/common/bufio"
@@ -116,24 +116,32 @@ func (s *Service) UpdateUsers(users map[string]string) {
 }
 
 func (s *Service) Close() error {
-	var shutdownErr error
+	var closeErr error
+	closeOwned := func(owner io.Closer) {
+		if owner == nil {
+			return
+		}
+		if err := owner.Close(); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, http.ErrServerClosed) {
+			closeErr = errors.Join(closeErr, err)
+		}
+	}
 	if s.httpServer != nil {
 		const shutdownTimeout = 5 * time.Second
 		ctx, cancel := context.WithTimeout(s.ctx, shutdownTimeout)
-		shutdownErr = s.httpServer.Shutdown(ctx)
+		err := s.httpServer.Shutdown(ctx)
 		cancel()
-		if errors.Is(shutdownErr, http.ErrServerClosed) {
-			shutdownErr = nil
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			closeErr = errors.Join(closeErr, err)
 		}
+		closeOwned(s.httpServer)
 	}
-	closeErr := common.Close(
-		common.PtrOrNil(s.httpServer),
-		s.tlsListener,
-		s.tcpListener,
-		common.PtrOrNil(s.h3Server),
-		s.udpConn,
-	)
-	return E.Errors(shutdownErr, closeErr)
+	closeOwned(s.tlsListener)
+	closeOwned(s.tcpListener)
+	if s.h3Server != nil {
+		closeOwned(s.h3Server)
+	}
+	closeOwned(s.udpConn)
+	return closeErr
 }
 
 func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {

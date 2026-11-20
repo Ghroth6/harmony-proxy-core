@@ -42,7 +42,7 @@ func (o VmessOption) Equal(config C.InboundConfig) bool {
 type Vmess struct {
 	*Base
 	config *VmessOption
-	l      C.MultiAddrListener
+	l      *sing_vmess.Listener
 	vs     LC.VmessServer
 }
 

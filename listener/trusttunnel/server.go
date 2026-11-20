@@ -29,7 +29,7 @@ type Listener struct {
 	services     []*trusttunnel.Service
 }
 
-func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (sl *Listener, err error) {
+func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-TRUSTTUNNEL"),
@@ -68,7 +68,7 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 		tlsConfig.ClientCAs = pool
 	}
 
-	sl = &Listener{
+	sl := &Listener{
 		config:    config,
 		tlsConfig: tlsConfig,
 	}
@@ -86,6 +86,11 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 		return nil, errors.New("disallow using TrustTunnel without certificates config")
 	}
 
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
 	if len(config.Network) == 0 {
 		config.Network = []string{"tcp"}
 	}
@@ -110,7 +115,6 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 		if listenTCP {
 			tcpListener, err = lc.Listen(context.Background(), "tcp", addr)
 			if err != nil {
-				_ = sl.Close()
 				return nil, err
 			}
 			sl.listeners = append(sl.listeners, tcpListener)
@@ -118,7 +122,6 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 		if listenUDP {
 			udpConn, err = lc.ListenPacket(context.Background(), "udp", addr)
 			if err != nil {
-				_ = sl.Close()
 				return nil, err
 			}
 
@@ -137,14 +140,12 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 			QUICCwnd:              config.CWND,
 			QUICBBRProfile:        config.BBRProfile,
 		})
+		sl.services = append(sl.services, service)
 		service.UpdateUsers(config.Users)
 		err = service.Start(tcpListener, udpConn, tlsConfig)
 		if err != nil {
-			_ = sl.Close()
 			return nil, err
 		}
-
-		sl.services = append(sl.services, service)
 	}
 
 	return sl, nil
@@ -154,21 +155,16 @@ func (l *Listener) Close() error {
 	l.closed = true
 	var retErr error
 	for _, lis := range l.services {
-		err := lis.Close()
-		if err != nil {
-			retErr = err
-		}
+		retErr = errors.Join(retErr, lis.Close())
 	}
 	for _, lis := range l.listeners {
-		err := lis.Close()
-		if err != nil {
-			retErr = err
+		if err := lis.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			retErr = errors.Join(retErr, err)
 		}
 	}
 	for _, lis := range l.udpListeners {
-		err := lis.Close()
-		if err != nil {
-			retErr = err
+		if err := lis.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			retErr = errors.Join(retErr, err)
 		}
 	}
 	return retErr
