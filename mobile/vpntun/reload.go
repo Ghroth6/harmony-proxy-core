@@ -5,6 +5,7 @@ package vpntun
 import (
 	"errors"
 
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/mobile/profile"
@@ -54,6 +55,9 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	if e.transport == nil && !requestsExplicitListener(raw) {
 		return reject("PROXY_NO_USABLE_ENTRY")
 	}
+	if !runtimeDNSCacheReady(raw) {
+		return reject("VPN_DNS_CACHE_UNAVAILABLE")
+	}
 	attempt := e.startup.Load()
 	if !attempt.state.CompareAndSwap(startCommitted, startPending) {
 		return reject("RUN_RELOAD_CANCELLED")
@@ -64,6 +68,7 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	if attempt.state.Load() != startPending {
 		return stop("RUN_RELOAD_CANCELLED")
 	}
+	resolver.StoreFakePoolState()
 	parsed, err := config.ParseRawConfig(raw)
 	if err != nil {
 		if errors.Is(err, config.ErrProxyRelease) {

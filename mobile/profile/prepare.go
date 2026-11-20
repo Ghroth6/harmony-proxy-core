@@ -89,6 +89,9 @@ func Prepare(operationID string, input []byte, preparationRoot string) (receipt 
 			receipt.State, receipt.Code = "failure", "PROFILE_CLEANUP_FAILED"
 		}
 	}()
+	// The parser uses the same range, filters and upstream settings with an
+	// in-memory pool. Only the runtime owner may open the shared cache.db.
+	raw.Profile.StoreFakeIP = false
 	parsed, err := config.ParseRawConfig(raw)
 	if err != nil {
 		receipt.State, receipt.Code = "invalid", "PROFILE_PARSE_INVALID"
