@@ -117,7 +117,7 @@ func applyConfig(cfg *config.Config, force, activate bool) error {
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
-	updateDNS(cfg.DNS, cfg.General.IPv6)
+	dnsCleanup := updateDNS(cfg.DNS, cfg.General.IPv6)
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
 	var listenerCleanup error
 	if activate {
@@ -145,7 +145,7 @@ func applyConfig(cfg *config.Config, force, activate bool) error {
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
-	return errors.Join(proxyCleanup, listenerCleanup)
+	return errors.Join(proxyCleanup, listenerCleanup, dnsCleanup)
 }
 
 func initInnerTcp() {
@@ -260,15 +260,14 @@ func updateNTP(c *config.NTP) {
 	}
 }
 
-func updateDNS(c *config.DNS, generalIPv6 bool) {
+func updateDNS(c *config.DNS, generalIPv6 bool) error {
 	if !c.Enable {
 		resolver.DefaultResolver = nil
 		resolver.DefaultHostMapper = nil
 		resolver.DefaultService = nil
 		resolver.ProxyServerHostResolver = nil
 		resolver.DirectHostResolver = nil
-		dns.ReCreateServer("", nil, nil)
-		return
+		return dns.ReCreateServer("", nil, nil)
 	}
 
 	ipv6 := c.IPv6 && generalIPv6
@@ -325,7 +324,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 
 	lc := inbound.NewListenConfig()
 	lc.SetRouteMark(c.ListenRoutingMark)
-	dns.ReCreateServer(c.Listen, lc, s)
+	return dns.ReCreateServer(c.Listen, lc, s)
 }
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {

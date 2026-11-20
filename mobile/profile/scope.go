@@ -179,9 +179,6 @@ func resourceDNS(raw *config.RawConfig) bool {
 		return true
 	}
 	if dns.EnhancedMode == C.DNSFakeIP {
-		if raw.Profile.StoreFakeIP {
-			return true
-		}
 		if dns.FakeIPFilterMode == C.FilterRule {
 			if resourceRules(dns.FakeIPFilter) {
 				return true

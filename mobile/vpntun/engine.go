@@ -10,8 +10,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/listener"
 	"github.com/metacubex/mihomo/mobile/network"
@@ -156,6 +158,9 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if attempt.state.Load() == startCancelled {
 		return e.failStart(device, "VPN_START_CANCELLED")
 	}
+	if !runtimeDNSCacheReady(raw) {
+		return e.failStart(device, "VPN_DNS_CACHE_UNAVAILABLE")
+	}
 	configuration, err := config.ParseRawConfig(raw)
 	if err != nil {
 		if errors.Is(err, config.ErrProxyRelease) {
@@ -212,7 +217,11 @@ func bindingsReady(cfg *config.Config) bool {
 		listener.GetTuicConf().Enable != general.TuicServer.Enable {
 		return false
 	}
-	return listener.InboundListenersReady(cfg.Listeners)
+	dnsAddress := ""
+	if cfg.DNS.Enable {
+		dnsAddress = cfg.DNS.Listen
+	}
+	return dns.ListenerReady(dnsAddress) && listener.InboundListenersReady(cfg.Listeners)
 }
 
 func rejectDevice(generation uint64, device PacketDevice, code string) Snapshot {
@@ -265,12 +274,16 @@ func (e *Engine) stopLocked(code string) Snapshot {
 			e.closeErr = errors.Join(e.closeErr, conn.Close())
 			return true
 		})
+		mapper := resolver.DefaultHostMapper
 		defaults, err := config.Parse(nil)
 		if err == nil {
 			err = executor.ApplyConfigSuspended(defaults, true)
 			if !bindingsReady(defaults) {
 				err = errors.Join(err, errors.New("VPN reset did not release listeners"))
 			}
+		}
+		if mapper != nil {
+			mapper.StoreFakePoolState()
 		}
 		e.closeErr = errors.Join(e.closeErr, err)
 		e.applied = false

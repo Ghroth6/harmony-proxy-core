@@ -2,7 +2,10 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"net"
+	"sync"
+	"time"
 
 	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -13,16 +16,20 @@ import (
 )
 
 var (
-	address string
-	server  = &Server{}
+	serverMu sync.Mutex
+	address  string
+	server   *Server
 
 	dnsDefaultTTL uint32 = 600
 )
 
 type Server struct {
+	serviceMu sync.RWMutex
 	service   resolver.Service
-	tcpServer *D.Server
-	udpServer *D.Server
+	context   context.Context
+	cancel    context.CancelFunc
+	tcpServer *dnsSocket
+	udpServer *dnsSocket
 }
 
 type serverHandler struct {
@@ -30,23 +37,23 @@ type serverHandler struct {
 	isUDP bool
 }
 
-// ServeDNS implement D.Handler ServeDNS
 func (s serverHandler) ServeDNS(w D.ResponseWriter, r *D.Msg) {
-	msg, err := s.service.ServeMsg(context.Background(), r)
+	s.serviceMu.RLock()
+	service := s.service
+	s.serviceMu.RUnlock()
+	msg, err := service.ServeMsg(s.context, r)
 	if err != nil {
 		m := new(D.Msg)
 		m.SetRcode(r, D.RcodeServerFailure)
-		// does not matter if this write fails
-		w.WriteMsg(m)
+		_ = w.WriteMsg(m)
 		return
 	}
 	if s.isUDP {
-		// RFC 6891: fit the reply into the client's advertised buffer size,
-		// setting the TC bit if records must be dropped; 512 when no OPT present
+		// Honor the client's UDP size, including the default without OPT.
 		msg.Truncate(resolver.RequestUDPSize(r))
 	}
 	msg.Compress = true
-	w.WriteMsg(msg)
+	_ = w.WriteMsg(msg)
 }
 
 func (s *Server) UDPHandler() D.Handler {
@@ -58,73 +65,123 @@ func (s *Server) TCPHandler() D.Handler {
 }
 
 func (s *Server) SetService(service resolver.Service) {
+	s.serviceMu.Lock()
+	defer s.serviceMu.Unlock()
 	s.service = service
 }
 
-func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
-	if addr == address && service != nil {
+// ReCreateServer checks both socket acquisitions. The caller can separately
+// observe readiness and a failure to release previously owned sockets.
+func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) error {
+	serverMu.Lock()
+	defer serverMu.Unlock()
+	if addr != "" && addr == address && service != nil && server.ready() {
 		server.SetService(service)
-		return
+		return nil
 	}
-
-	if server.tcpServer != nil {
-		_ = server.tcpServer.Shutdown()
-		server.tcpServer = nil
-	}
-
-	if server.udpServer != nil {
-		_ = server.udpServer.Shutdown()
-		server.udpServer = nil
-	}
-
-	server.service = nil
-	address = ""
-
-	if addr == "" || lc == nil || service == nil {
-		return
-	}
-
-	var err error
-	defer func() {
+	if server != nil {
+		err := server.close()
+		server, address = nil, ""
 		if err != nil {
-			log.Errorln("Start DNS server error: %s", err.Error())
+			return err
 		}
-	}()
-
+	}
+	if addr == "" || lc == nil || service == nil {
+		return nil
+	}
 	_, port, err := net.SplitHostPort(addr)
 	if port == "0" || port == "" || err != nil {
-		return
+		log.Errorln("Invalid DNS listen address")
+		return nil
+	}
+	packet, err := lc.ListenPacket(context.Background(), "udp", addr)
+	if err != nil {
+		log.Errorln("Start DNS server(UDP) error: %s", err.Error())
+		return nil
+	}
+	tcp, err := lc.Listen(context.Background(), "tcp", addr)
+	if err != nil {
+		log.Errorln("Start DNS server(TCP) error: %s", err.Error())
+		return packet.Close()
+	}
+	if err := sockopt.UDPReuseaddr(packet); err != nil {
+		log.Warnln("Failed to Reuse UDP Address: %s", err.Error())
 	}
 
-	address = addr
-	server = &Server{service: service}
+	ctx, cancel := context.WithCancel(context.Background())
+	next := &Server{service: service, context: ctx, cancel: cancel}
+	next.udpServer, err = startDNSSocket(&D.Server{Addr: addr, PacketConn: packet, Handler: next.UDPHandler()})
+	if err != nil {
+		cancel()
+		return errors.Join(packet.Close(), tcp.Close())
+	}
+	next.tcpServer, err = startDNSSocket(&D.Server{Addr: addr, Listener: tcp, Handler: next.TCPHandler()})
+	if err != nil {
+		return errors.Join(tcp.Close(), next.close())
+	}
+	server, address = next, addr
+	log.Infoln("DNS server listening over UDP and TCP at: %s", addr)
+	return nil
+}
 
+func ListenerReady(addr string) bool {
+	serverMu.Lock()
+	defer serverMu.Unlock()
+	return addr == address && (addr == "" || server.ready())
+}
+
+func (s *Server) ready() bool {
+	return s != nil && s.tcpServer.active() && s.udpServer.active()
+}
+
+func (s *Server) close() error {
+	s.cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return errors.Join(s.tcpServer.close(ctx), s.udpServer.close(ctx))
+}
+
+type dnsSocket struct {
+	server *D.Server
+	done   chan struct{}
+}
+
+func startDNSSocket(server *D.Server) (*dnsSocket, error) {
+	socket := &dnsSocket{server: server, done: make(chan struct{})}
+	ready := make(chan struct{})
+	settled := make(chan error, 1)
+	server.NotifyStartedFunc = func() { close(ready) }
 	go func() {
-		p, err := lc.ListenPacket(context.Background(), "udp", addr)
+		err := server.ActivateAndServe()
 		if err != nil {
-			log.Errorln("Start DNS server(UDP) error: %s", err.Error())
-			return
+			log.Errorln("DNS server error: %s", err.Error())
 		}
-
-		if err := sockopt.UDPReuseaddr(p); err != nil {
-			log.Warnln("Failed to Reuse UDP Address: %s", err)
-		}
-
-		log.Infoln("DNS server(UDP) listening at: %s", p.LocalAddr().String())
-		server.udpServer = &D.Server{Addr: addr, PacketConn: p, Handler: server.UDPHandler()}
-		_ = server.udpServer.ActivateAndServe()
+		close(socket.done)
+		settled <- err
 	}()
+	select {
+	case <-ready:
+		return socket, nil
+	case err := <-settled:
+		return nil, err
+	}
+}
 
-	go func() {
-		l, err := lc.Listen(context.Background(), "tcp", addr)
-		if err != nil {
-			log.Errorln("Start DNS server(TCP) error: %s", err.Error())
-			return
-		}
+func (s *dnsSocket) active() bool {
+	if s == nil {
+		return false
+	}
+	select {
+	case <-s.done:
+		return false
+	default:
+		return true
+	}
+}
 
-		log.Infoln("DNS server(TCP) listening at: %s", l.Addr().String())
-		server.tcpServer = &D.Server{Addr: addr, Listener: l, Handler: server.TCPHandler()}
-		_ = server.tcpServer.ActivateAndServe()
-	}()
-
+func (s *dnsSocket) close(ctx context.Context) error {
+	if !s.active() {
+		return nil
+	}
+	return s.server.ShutdownContext(ctx)
 }
