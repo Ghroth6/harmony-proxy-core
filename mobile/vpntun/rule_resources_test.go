@@ -281,6 +281,10 @@ rules: ['RULE-SET,file-mrs,REJECT', 'MATCH,DIRECT']
 	if !matches("replacement.example") || matches("first.example") {
 		t.Fatal("replacement MRS was not used by the same live RuleSet")
 	}
+	write([]byte("corrupted source after valid adoption"))
+	if applied := engine.Reload(1, 1, []byte(text)); !applied.Applied || !matches("replacement.example") {
+		t.Fatalf("reopening an unreadable replacement erased adopted MRS: %+v", applied)
+	}
 }
 
 func retryRuleOperation(t *testing.T, engine *vpntun.Engine, request vpntun.RuleResourceRequest, code string) {

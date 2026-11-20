@@ -62,7 +62,7 @@ func (e *Engine) installRuleResources(generation uint64, configurationID string,
 	}
 	caches := make(map[string]string)
 	for name, provider := range parsed.RuleProviders {
-		if provider.VehicleType() == P.HTTP {
+		if provider.VehicleType() == P.HTTP || provider.VehicleType() == P.File {
 			identity, err := json.Marshal([]any{configurationID, name, raw.RuleProvider[name]})
 			if err != nil {
 				return false
@@ -78,7 +78,8 @@ func (e *Engine) installRuleResources(generation uint64, configurationID string,
 	}
 	for name, provider := range parsed.RuleProviders {
 		if rules, ok := provider.(*RP.RuleSetProvider); ok {
-			rules.EnableManaged(ctx, caches[name], fileRoot)
+			cache := caches[name]
+			rules.EnableManagedWithPolicy(ctx, cache, fileRoot, cache+".policy")
 		}
 	}
 	return true
