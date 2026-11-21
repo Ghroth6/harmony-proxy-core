@@ -28,23 +28,24 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, _, err := wsUpgrade(r, w)
-	if err != nil {
-		return
-	}
-
 	intervalStr := r.URL.Query().Get("interval")
 	interval := 1000
 	if intervalStr != "" {
-		t, err := strconv.Atoi(intervalStr)
-		if err != nil {
+		t, err := strconv.ParseInt(intervalStr, 10, 32)
+		if err != nil || t <= 0 {
 			render.Status(r, http.StatusBadRequest)
 			render.JSON(w, r, ErrBadRequest)
 			return
 		}
 
-		interval = t
+		interval = int(t)
 	}
+
+	conn, _, err := wsUpgrade(r, w)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
 
 	buf := &bytes.Buffer{}
 	sendSnapshot := func() error {
@@ -63,9 +64,14 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 
 	tick := time.NewTicker(time.Millisecond * time.Duration(interval))
 	defer tick.Stop()
-	for range tick.C {
-		if err := sendSnapshot(); err != nil {
-			break
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-tick.C:
+			if err := sendSnapshot(); err != nil {
+				return
+			}
 		}
 	}
 }

@@ -63,6 +63,10 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 		return reject("RUN_RELOAD_CANCELLED")
 	}
 	tunnel.OnSuspend()
+	e.closeController()
+	if e.closeErr != nil {
+		return stop("VPN_RELEASE_FAILED")
+	}
 	e.requests.stop()
 	if attempt.state.Load() != startPending {
 		return stop("RUN_RELOAD_CANCELLED")
@@ -88,6 +92,9 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	if !bindingsReady(parsed) {
 		return stop("RUN_RELOAD_LISTENER_NOT_READY")
 	}
+	if err := e.bindController(parsed, generation, e.profileRevision+1); err != nil {
+		return stop("CONTROLLER_LISTENER_NOT_READY")
+	}
 	if e.transport != nil && e.transport.Err() != nil {
 		return stop("VPN_TUN_IO_FAILED")
 	}
@@ -101,5 +108,6 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	}
 	tunnel.OnRunning()
 	e.profileRevision++
+	e.controller.Activate()
 	return ReloadReceipt{Snapshot: e.last, ProfileRevision: e.profileRevision, Applied: true}
 }
