@@ -62,11 +62,19 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	if !valid {
 		return reject("PROFILE_PROXY_RESOURCE_OWNER_INVALID")
 	}
+	ruleLocations, valid := planRuleResources(e.home, e.nodeGraph.configurationID, raw)
+	if !valid {
+		return reject("PROFILE_RULE_RESOURCE_OWNER_INVALID")
+	}
 	attempt := e.startup.Load()
 	if !attempt.state.CompareAndSwap(startCommitted, startPending) {
 		return reject("RUN_RELOAD_CANCELLED")
 	}
 	tunnel.OnSuspend()
+	e.closeController()
+	if e.closeErr != nil {
+		return stop("VPN_RELEASE_FAILED")
+	}
 	e.requests.stop()
 	e.health.stop()
 	e.closeErr = errors.Join(e.closeErr, e.releaseRuleResources())
@@ -91,10 +99,7 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 		return stop("RUN_RELOAD_CANCELLED")
 	}
 	parsed.Profile.StoreSelected = false
-	if !e.installRuleResources(generation, e.nodeGraph.configurationID, raw, parsed) {
-		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(parsed))
-		return stop("PROFILE_RULE_RESOURCE_OWNER_INVALID")
-	}
+	e.installRuleResources(generation, ruleLocations, parsed)
 	e.installProxyResources(generation, locations, parsed)
 	e.nodeGraph = &runNodes{configurationID: e.nodeGraph.configurationID, config: parsed}
 	if err := executor.ApplyConfigSuspended(parsed, true); err != nil {
@@ -103,6 +108,9 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	}
 	if !bindingsReady(parsed) {
 		return stop("RUN_RELOAD_LISTENER_NOT_READY")
+	}
+	if err := e.bindController(parsed, generation, e.profileRevision+1); err != nil {
+		return stop("CONTROLLER_LISTENER_NOT_READY")
 	}
 	if e.transport != nil && e.transport.Err() != nil {
 		return stop("VPN_TUN_IO_FAILED")
@@ -117,5 +125,6 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	}
 	tunnel.OnRunning()
 	e.profileRevision++
+	e.controller.Activate()
 	return ReloadReceipt{Snapshot: e.last, ProfileRevision: e.profileRevision, Applied: true}
 }

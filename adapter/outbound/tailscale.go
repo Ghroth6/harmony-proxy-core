@@ -45,6 +45,7 @@ type Tailscale struct {
 	backendInitOnce sync.Once
 	backendInitCh   chan struct{}
 	backendInitErr  error
+	backendWatcher  sync.WaitGroup
 
 	serverStarted bool
 
@@ -198,6 +199,7 @@ func (t *Tailscale) start() error {
 			t.setBackendInitialized(err)
 			return
 		}
+		t.backendWatcher.Add(1)
 		go t.watchBackendState()
 	})
 	return t.startErr
@@ -211,12 +213,15 @@ func (t *Tailscale) ensureStarted(ctx context.Context) error {
 }
 
 func (t *Tailscale) watchBackendState() {
+	defer t.backendWatcher.Done()
 	lc, err := t.server.LocalClient()
 	if err != nil {
 		t.setBackendInitialized(err)
 		return
 	}
-	watcher, err := lc.WatchIPNBus(t.ctx, ipn.NotifyInitialState)
+	// A direct peer can finish its WireGuard handshake without a DERP
+	// event. Poll engine status until the backend observes that live peer.
+	watcher, err := lc.WatchIPNBus(t.ctx, ipn.NotifyInitialState|ipn.NotifyWatchEngineUpdates)
 	if err != nil {
 		t.setBackendInitialized(err)
 		return
@@ -238,13 +243,12 @@ func (t *Tailscale) watchBackendState() {
 		if *n.State != ipn.NoState && !backendInitialized {
 			t.setBackendInitialized(nil)
 			backendInitialized = true
-			if !exitNodeNeedsStatus {
-				return
-			}
 		}
-		if exitNodeNeedsStatus && *n.State == ipn.Running {
-			if err := t.applyExitNodePrefs(t.ctx); err != nil {
-				log.Warnln("[Tailscale](%s) set exit node failed: %v", t.Name(), err)
+		if *n.State == ipn.Running {
+			if exitNodeNeedsStatus {
+				if err := t.applyExitNodePrefs(t.ctx); err != nil {
+					log.Warnln("[Tailscale](%s) set exit node failed: %v", t.Name(), err)
+				}
 			}
 			return
 		}
@@ -472,6 +476,7 @@ func (t *Tailscale) Close() error {
 	t.startOnce.Do(func() {
 		t.startErr = errors.New("tailscale outbound closed")
 	})
+	t.backendWatcher.Wait()
 	if t.server != nil && t.serverStarted { // tsnet.Server.Close() must not be called before or concurrently with Start.
 		return t.server.Close()
 	}

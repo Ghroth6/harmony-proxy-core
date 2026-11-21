@@ -142,7 +142,9 @@ func applyConfig(cfg *config.Config, force, activate bool) error {
 	} else {
 		tunnel.OnSuspend()
 	}
-	updateUpdater(cfg)
+	if activate {
+		updateUpdater(cfg)
+	}
 
 	resolver.ResetConnection()
 	return errors.Join(proxyCleanup, listenerCleanup, dnsCleanup)

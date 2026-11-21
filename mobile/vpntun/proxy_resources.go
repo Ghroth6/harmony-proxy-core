@@ -77,14 +77,8 @@ func planProxyResources(home, configurationID string, raw *config.RawConfig) (ma
 				location.cachePath = filepath.Join(directory, "resource")
 			}
 			if strings.EqualFold(key, "type") && field == "file" {
-				for pathKey, pathValue := range entry {
-					if strings.EqualFold(pathKey, "path") {
-						path, ok := pathValue.(string)
-						if !ok || !filepath.IsLocal(path) || filepath.Clean(path) == "." {
-							return nil, false
-						}
-						entry[pathKey] = filepath.Join(fileRoot, path)
-					}
+				if !profile.BindReferencedFile(fileRoot, entry) {
+					return nil, false
 				}
 			}
 		}

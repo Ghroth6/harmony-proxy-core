@@ -15,6 +15,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/hub/executor"
+	"github.com/metacubex/mihomo/hub/route"
 	"github.com/metacubex/mihomo/listener"
 	"github.com/metacubex/mihomo/mobile/network"
 	"github.com/metacubex/mihomo/mobile/profile"
@@ -63,6 +64,7 @@ type Engine struct {
 	sessionMode     *tunnel.TunnelMode
 	nodeGraph       *runNodes
 	nodeStore       NodePreferenceStore
+	controller      *route.MobileController
 	health          nodeHealth
 	ruleResources   atomic.Pointer[runRuleResources]
 	geoResources    atomic.Pointer[runGeoResources]
@@ -178,6 +180,10 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if !valid {
 		return e.failStart(device, "PROFILE_PROXY_RESOURCE_OWNER_INVALID")
 	}
+	ruleLocations, valid := planRuleResources(e.home, options.ConfigurationID, raw)
+	if !valid {
+		return e.failStart(device, "PROFILE_RULE_RESOURCE_OWNER_INVALID")
+	}
 	if err := e.installGeoResources(generation, options.ConfigurationID, raw); err != nil {
 		return e.failStart(device, "GEO_MATCHER_UNAVAILABLE")
 	}
@@ -189,10 +195,7 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 		return e.failStart(device, geoRuntimeCode(err, "VPN_CONFIG_INVALID"))
 	}
 	configuration.Profile.StoreSelected = false
-	if !e.installRuleResources(generation, options.ConfigurationID, raw, configuration) {
-		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(configuration))
-		return e.failStart(device, "PROFILE_RULE_RESOURCE_OWNER_INVALID")
-	}
+	e.installRuleResources(generation, ruleLocations, configuration)
 	e.installProxyResources(generation, locations, configuration)
 	e.nodeGraph = &runNodes{configurationID: options.ConfigurationID, config: configuration}
 	e.applied = true
@@ -205,6 +208,9 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	}
 	if !bindingsReady(configuration) {
 		return e.failStart(device, "VPN_LISTENER_NOT_READY")
+	}
+	if err := e.bindController(configuration, generation, 1); err != nil {
+		return e.failStart(device, "CONTROLLER_LISTENER_NOT_READY")
 	}
 	if vpn {
 		e.transport, err = Open(context.Background(), device, options, tunnel.Tunnel)
@@ -228,6 +234,7 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	tunnel.OnRunning()
 	e.profileRevision = 1
 	e.last = Snapshot{Generation: generation, State: "running"}
+	e.controller.Activate()
 	return e.last
 }
 
@@ -302,6 +309,7 @@ func (e *Engine) stopLocked(code string) Snapshot {
 	if e.applied {
 		tunnel.OnSuspend()
 	}
+	e.closeController()
 	e.closeErr = errors.Join(e.closeErr, e.releaseRuleResources())
 	e.closeErr = errors.Join(e.closeErr, e.releaseGeoResources())
 	e.cancelProxyResources()
