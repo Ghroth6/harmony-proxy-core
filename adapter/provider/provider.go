@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,6 +71,23 @@ func (bp *baseProvider) Initial() error {
 
 func (bp *baseProvider) HealthCheck() {
 	bp.healthCheck.check()
+}
+
+func (bp *baseProvider) HealthTargets() []HealthTarget {
+	return bp.healthCheck.targets()
+}
+
+// CheckHealth performs the provider's actual HTTP health plan and returns
+// per-target results. Provider retirement cancels an outstanding check.
+func (bp *baseProvider) CheckHealth(ctx context.Context) []HealthTargetResult {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if bp.healthCheck.ctx.Err() != nil {
+		return nil
+	}
+	stop := context.AfterFunc(bp.healthCheck.ctx, cancel)
+	defer stop()
+	return bp.healthCheck.run(ctx, true)
 }
 
 func (bp *baseProvider) Type() P.ProviderType {

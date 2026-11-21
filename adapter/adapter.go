@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -164,13 +165,27 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 // URLTest get the delay for the specified URL
 // implements C.Proxy
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
-	var satisfied bool
+	result, err := p.URLTestWithResult(ctx, url, expectedStatus)
+	return result.Delay, err
+}
 
+type URLTestResult struct {
+	Delay      uint16
+	HTTPStatus int
+	Accepted   bool
+}
+
+// URLTestWithResult reports the same upstream operation's HTTP result. A
+// deliberately cancelled probe leaves the previous observations in place.
+func (p *Proxy) URLTestWithResult(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (result URLTestResult, err error) {
 	defer func() {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
 		alive := err == nil
 		record := C.DelayHistory{Time: time.Now()}
 		if alive {
-			record.Delay = t
+			record.Delay = result.Delay
 		}
 
 		p.alive.Store(alive)
@@ -186,7 +201,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			}
 		})
 
-		if !satisfied {
+		if !result.Accepted {
 			record.Delay = 0
 			alive = false
 		}
@@ -273,12 +288,13 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		}
 	}
 
-	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
-	t = uint16(time.Since(start) / time.Millisecond)
-	if t == 0 {
+	result.HTTPStatus = resp.StatusCode
+	result.Accepted = expectedStatus.Check(uint16(resp.StatusCode))
+	result.Delay = uint16(time.Since(start) / time.Millisecond)
+	if result.Delay == 0 {
 		// a zero delay means a failed test to callers, so report a test
 		// that completed in under a millisecond as 1 ms
-		t = 1
+		result.Delay = 1
 	}
 	return
 }

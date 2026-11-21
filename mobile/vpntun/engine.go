@@ -63,6 +63,7 @@ type Engine struct {
 	sessionMode     *tunnel.TunnelMode
 	nodeGraph       *runNodes
 	nodeStore       NodePreferenceStore
+	health          nodeHealth
 	// One activation fence survives for the run so Stop can reject any later
 	// replacement even while it waits for the engine mutex.
 	startup atomic.Pointer[startup]
@@ -272,6 +273,7 @@ func (e *Engine) stopLocked(code string) Snapshot {
 		tunnel.OnSuspend()
 	}
 	e.requests.stop()
+	e.health.stop()
 	protectionResult := e.protected.Unregister(e.last.Generation)
 	if e.transport != nil {
 		e.closeErr = errors.Join(e.closeErr, e.transport.Close())
