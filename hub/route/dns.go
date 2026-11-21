@@ -36,7 +36,7 @@ func queryDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), resolver.DefaultDNSTimeout)
 	defer cancel()
 
 	msg := dns.Msg{}

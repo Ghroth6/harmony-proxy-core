@@ -99,6 +99,9 @@ type GeoXUrl struct {
 	GeoSite string `json:"geo-site"`
 }
 
+// MobileUnixControllerSocket is the private application socket name.
+const MobileUnixControllerSocket = "control.sock"
+
 // Controller config
 type Controller struct {
 	ExternalController            string

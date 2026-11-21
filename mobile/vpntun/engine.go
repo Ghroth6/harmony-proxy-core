@@ -15,6 +15,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/hub/executor"
+	"github.com/metacubex/mihomo/hub/route"
 	"github.com/metacubex/mihomo/listener"
 	"github.com/metacubex/mihomo/mobile/network"
 	"github.com/metacubex/mihomo/mobile/profile"
@@ -63,6 +64,7 @@ type Engine struct {
 	sessionMode     *tunnel.TunnelMode
 	nodeGraph       *runNodes
 	nodeStore       NodePreferenceStore
+	controller      *route.MobileController
 	health          nodeHealth
 	ruleResources   atomic.Pointer[runRuleResources]
 	geoResources    atomic.Pointer[runGeoResources]
@@ -207,6 +209,9 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if !bindingsReady(configuration) {
 		return e.failStart(device, "VPN_LISTENER_NOT_READY")
 	}
+	if err := e.bindController(configuration, generation, 1); err != nil {
+		return e.failStart(device, "CONTROLLER_LISTENER_NOT_READY")
+	}
 	if vpn {
 		e.transport, err = Open(context.Background(), device, options, tunnel.Tunnel)
 		if err != nil {
@@ -229,6 +234,7 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	tunnel.OnRunning()
 	e.profileRevision = 1
 	e.last = Snapshot{Generation: generation, State: "running"}
+	e.controller.Activate()
 	return e.last
 }
 
@@ -303,6 +309,7 @@ func (e *Engine) stopLocked(code string) Snapshot {
 	if e.applied {
 		tunnel.OnSuspend()
 	}
+	e.closeController()
 	e.closeErr = errors.Join(e.closeErr, e.releaseRuleResources())
 	e.closeErr = errors.Join(e.closeErr, e.releaseGeoResources())
 	e.cancelProxyResources()

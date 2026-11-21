@@ -32,8 +32,13 @@ func getStorage(w http.ResponseWriter, r *http.Request) {
 
 func setStorage(w http.ResponseWriter, r *http.Request) {
 	key := getEscapeParam(r, "key")
-	data, err := io.ReadAll(r.Body)
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024*1024))
 	if err != nil {
+		if _, limited := err.(*http.MaxBytesError); limited {
+			render.Status(r, http.StatusRequestEntityTooLarge)
+			render.JSON(w, r, newError("payload exceeds 1MB limit"))
+			return
+		}
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, newError(err.Error()))
 		return
@@ -41,11 +46,6 @@ func setStorage(w http.ResponseWriter, r *http.Request) {
 	if !json.Valid(data) {
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, ErrBadRequest)
-		return
-	}
-	if len(data) > 1024*1024 {
-		render.Status(r, http.StatusRequestEntityTooLarge)
-		render.JSON(w, r, newError("payload exceeds 1MB limit"))
 		return
 	}
 	cachefile.Cache().SetStorage(key, data)
