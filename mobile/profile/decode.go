@@ -19,7 +19,7 @@ func DecodeRuntime(input []byte) (*config.RawConfig, error) {
 	if len(bytes.TrimSpace(input)) == 0 {
 		return nil, errors.New("empty configuration")
 	}
-	raw, err := config.UnmarshalRawConfig(input)
+	raw, err := config.UnmarshalManagedConfig(input)
 	if err != nil {
 		return nil, err
 	}

@@ -74,17 +74,21 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	e.requests.stop()
 	e.health.stop()
 	e.closeErr = errors.Join(e.closeErr, e.releaseRuleResources())
+	e.closeErr = errors.Join(e.closeErr, e.releaseGeoResources())
 	e.cancelProxyResources()
 	if attempt.state.Load() != startPending {
 		return stop("RUN_RELOAD_CANCELLED")
 	}
 	resolver.StoreFakePoolState()
+	if err := e.installGeoResources(generation, raw); err != nil {
+		return stop("GEO_MATCHER_UNAVAILABLE")
+	}
 	parsed, err := config.ParseRawConfig(raw)
 	if err != nil {
 		if errors.Is(err, config.ErrProxyRelease) {
 			e.closeErr = errors.Join(e.closeErr, err)
 		}
-		return stop("RUN_RELOAD_PARSE_FAILED")
+		return stop(geoRuntimeCode(err, "RUN_RELOAD_PARSE_FAILED"))
 	}
 	if attempt.state.Load() != startPending {
 		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(parsed))

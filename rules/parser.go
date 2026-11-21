@@ -9,7 +9,31 @@ import (
 	RP "github.com/metacubex/mihomo/rules/provider"
 )
 
-func ParseRule(tp, payload, target string, params []string, subRules map[string][]C.Rule) (parsed C.Rule, parseErr error) {
+func ParseRule(tp, payload, target string, params []string, subRules map[string][]C.Rule) (C.Rule, error) {
+	return parseRule(tp, payload, target, params, subRules, nil)
+}
+
+// WithGeo binds resource-specific leaves including those below logic rules.
+func WithGeo(geo RC.ParseRuleFunc) RC.ParseRuleFunc {
+	if geo == nil {
+		return ParseRule
+	}
+	var parse RC.ParseRuleFunc
+	parse = func(tp, payload, target string, params []string, subRules map[string][]C.Rule) (C.Rule, error) {
+		switch tp {
+		case "GEOSITE", "GEOIP", "SRC-GEOIP", "IP-ASN", "SRC-IP-ASN":
+			return geo(tp, payload, target, params, subRules)
+		default:
+			return parseRule(tp, payload, target, params, subRules, parse)
+		}
+	}
+	return parse
+}
+
+func parseRule(tp, payload, target string, params []string, subRules map[string][]C.Rule, nested RC.ParseRuleFunc) (parsed C.Rule, parseErr error) {
+	if nested == nil {
+		nested = ParseRule
+	}
 	if tp != "MATCH" && payload == "" { // only MATCH allowed doesn't contain payload
 		return nil, fmt.Errorf("missing subsequent parameters: %s", tp)
 	}
@@ -80,13 +104,13 @@ func ParseRule(tp, payload, target string, params []string, subRules map[string]
 	case "REMATCH-NAME":
 		parsed, parseErr = RC.NewRematchName(payload, target)
 	case "SUB-RULE":
-		parsed, parseErr = logic.NewSubRule(payload, target, subRules, ParseRule)
+		parsed, parseErr = logic.NewSubRule(payload, target, subRules, nested)
 	case "AND":
-		parsed, parseErr = logic.NewAND(payload, target, ParseRule)
+		parsed, parseErr = logic.NewAND(payload, target, nested)
 	case "OR":
-		parsed, parseErr = logic.NewOR(payload, target, ParseRule)
+		parsed, parseErr = logic.NewOR(payload, target, nested)
 	case "NOT":
-		parsed, parseErr = logic.NewNOT(payload, target, ParseRule)
+		parsed, parseErr = logic.NewNOT(payload, target, nested)
 	case "RULE-SET":
 		isSrc, noResolve := RC.ParseParams(params)
 		parsed, parseErr = RP.NewRuleSet(payload, target, isSrc, noResolve)

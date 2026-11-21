@@ -11,6 +11,7 @@ import (
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
 	_ "github.com/metacubex/mihomo/hub/executor" // links the fixed parser's temporary general update
+	"github.com/metacubex/mihomo/mobile/georesource"
 	"github.com/metacubex/mihomo/mobile/validation"
 )
 
@@ -21,6 +22,7 @@ type Receipt struct {
 	Code          string                  `json:"code"`
 	InputDigest   string                  `json:"inputDigest"`
 	CoreIdentity  validation.CoreIdentity `json:"coreIdentity"`
+	PackageGeo    []georesource.Kind      `json:"packageGeo,omitempty"`
 }
 
 var prepareMu sync.Mutex
@@ -92,6 +94,7 @@ func Prepare(operationID string, input []byte, preparationRoot string) (receipt 
 	// The parser uses the same range, filters and upstream settings with an
 	// in-memory pool. Only the runtime owner may open the shared cache.db.
 	raw.Profile.StoreFakeIP = false
+	packageGeo := planGeo(raw)
 	parsed, err := config.ParseRawConfig(raw)
 	if err != nil {
 		receipt.State, receipt.Code = "invalid", "PROFILE_PARSE_INVALID"
@@ -105,6 +108,7 @@ func Prepare(operationID string, input []byte, preparationRoot string) (receipt 
 		return receipt
 	}
 	receipt.State = "ready"
+	receipt.PackageGeo = packageGeo()
 	return receipt
 }
 
