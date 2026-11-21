@@ -2,6 +2,7 @@ package resource_test
 
 import (
 	"context"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/resource"
 )
 
@@ -135,5 +137,81 @@ func TestManagedResumeCertifiesTheSameCommittedBodyWithoutASecondPolicyWrite(t *
 	defer second.Close()
 	if _, err := second.Initial(); err != nil || adopted != "body 3" || second.ManagedStatus().Paused || calls.Load() != 3 {
 		t.Fatalf("restart returned older control state/body: %q, %v, %+v", adopted, err, second.ManagedStatus())
+	}
+}
+
+func TestManagedHTTPDowngradeRequiresExactConsentAcrossReopen(t *testing.T) {
+	var actualCleartext atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		actualCleartext.Add(1)
+		_, _ = w.Write([]byte("accepted fixture"))
+	}))
+	defer origin.Close()
+	var redirect atomic.Value
+	redirect.Store(origin.URL + "/first")
+	source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirect.Load().(string), http.StatusFound)
+	}))
+	defer source.Close()
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: source.Certificate().Raw})
+	if err := ca.AddCertificate(string(certificate)); err != nil {
+		t.Fatal(err)
+	}
+	defer ca.ResetCertificate()
+	path := filepath.Join(t.TempDir(), "resource")
+	create := func() *resource.Fetcher[string] {
+		vehicle := resource.NewHTTPVehicle(source.URL, path, "", nil, 3*time.Second, 2048)
+		fetcher := resource.NewFetcher("exact-downgrade", 0, vehicle, nil, func(data []byte) (string, error) {
+			return string(data), nil
+		}, nil)
+		fetcher.EnableManaged(context.Background(), path, "")
+		return fetcher
+	}
+	first := create()
+	defer first.Close()
+	pending, code := first.RefreshManaged("", false)
+	if code != "RESOURCE_HTTPS_DOWNGRADE" || pending.Challenge == "" || actualCleartext.Load() != 0 {
+		t.Fatalf("downgrade did not stop before HTTP: %+v %s (%d)", pending, code, actualCleartext.Load())
+	}
+	if _, code = first.AbortManaged("unrelated"); code != "RESOURCE_CONSENT_STALE" {
+		t.Fatalf("accepted stale abort: %s", code)
+	}
+	if paused, code := first.AbortManaged(pending.Challenge); code != "" || !paused.Paused || paused.Challenge != "" {
+		t.Fatalf("explicit abort did not pause: %+v %s", paused, code)
+	}
+	_ = first.Close()
+	second := create()
+	defer second.Close()
+	if _, err := second.Initial(); err != nil || !second.ManagedStatus().Paused || actualCleartext.Load() != 0 {
+		t.Fatalf("reopen sent HTTP after abort: %+v %v", second.ManagedStatus(), err)
+	}
+	pending, code = second.RefreshManaged("", false)
+	if code != "RESOURCE_HTTPS_DOWNGRADE" || pending.Challenge == "" || actualCleartext.Load() != 0 {
+		t.Fatalf("manual retry reused aborted consent: %+v %s", pending, code)
+	}
+	if next, code := second.RefreshManaged(pending.Challenge, false); code != "" || next.Paused || actualCleartext.Load() != 1 {
+		t.Fatalf("one-time consent did not allow one real request: %+v %s", next, code)
+	}
+	pending, code = second.RefreshManaged("", false)
+	if code != "RESOURCE_HTTPS_DOWNGRADE" || actualCleartext.Load() != 1 {
+		t.Fatalf("one-time consent survived another request: %+v %s", pending, code)
+	}
+	if next, code := second.RefreshManaged(pending.Challenge, true); code != "" || next.State != "unchanged" ||
+		actualCleartext.Load() != 2 {
+		t.Fatalf("remember consent on existing accepted bytes: %+v %s", next, code)
+	}
+	_ = second.Close()
+	third := create()
+	defer third.Close()
+	if _, err := third.Initial(); err != nil {
+		t.Fatal(err)
+	}
+	if next, code := third.RefreshManaged("", false); code != "" || next.State != "unchanged" || actualCleartext.Load() != 3 {
+		t.Fatalf("same source did not reuse remembered exact route: %+v %s", next, code)
+	}
+	redirect.Store(origin.URL + "/changed")
+	if next, code := third.RefreshManaged("", false); code != "RESOURCE_HTTPS_DOWNGRADE" ||
+		next.Challenge == pending.Challenge || actualCleartext.Load() != 3 {
+		t.Fatalf("changed redirect reused old consent: %+v %s", next, code)
 	}
 }

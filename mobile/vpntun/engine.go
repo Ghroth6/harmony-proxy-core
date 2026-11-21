@@ -65,6 +65,7 @@ type Engine struct {
 	nodeStore       NodePreferenceStore
 	health          nodeHealth
 	ruleResources   atomic.Pointer[runRuleResources]
+	proxyResources  atomic.Pointer[runProxyResources]
 	// One activation fence survives for the run so Stop can reject any later
 	// replacement even while it waits for the engine mutex.
 	startup atomic.Pointer[startup]
@@ -136,6 +137,9 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if code := profile.RuleResourceDeferral(raw); code != "" {
 		return e.failStart(device, code)
 	}
+	if code := profile.ProxyResourceDeferral(raw); code != "" {
+		return e.failStart(device, code)
+	}
 	if vpn {
 		if _, err := parseOptions(options); err != nil {
 			return e.failStart(device, "VPN_TUN_OPTIONS_INVALID")
@@ -169,6 +173,10 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if !runtimeDNSCacheReady(raw) {
 		return e.failStart(device, "VPN_DNS_CACHE_UNAVAILABLE")
 	}
+	locations, valid := planProxyResources(e.home, options.ConfigurationID, raw)
+	if !valid {
+		return e.failStart(device, "PROFILE_PROXY_RESOURCE_OWNER_INVALID")
+	}
 	configuration, err := config.ParseRawConfig(raw)
 	if err != nil {
 		if errors.Is(err, config.ErrProxyRelease) {
@@ -181,6 +189,7 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(configuration))
 		return e.failStart(device, "PROFILE_RULE_RESOURCE_OWNER_INVALID")
 	}
+	e.installProxyResources(generation, locations, configuration)
 	e.nodeGraph = &runNodes{configurationID: options.ConfigurationID, config: configuration}
 	e.applied = true
 	if err := executor.ApplyConfigSuspended(configuration, true); err != nil {
@@ -266,6 +275,9 @@ func (e *Engine) Stop(generation uint64) Snapshot {
 	if resources := e.ruleResources.Load(); resources != nil && resources.generation == generation {
 		resources.cancel()
 	}
+	if resource := e.proxyResources.Load(); resource != nil && resource.generation == generation {
+		resource.cancel()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if generation == 0 || generation != e.last.Generation {
@@ -284,6 +296,7 @@ func (e *Engine) stopLocked(code string) Snapshot {
 		tunnel.OnSuspend()
 	}
 	e.closeErr = errors.Join(e.closeErr, e.releaseRuleResources())
+	e.cancelProxyResources()
 	e.requests.stop()
 	e.health.stop()
 	protectionResult := e.protected.Unregister(e.last.Generation)

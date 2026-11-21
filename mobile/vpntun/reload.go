@@ -58,6 +58,10 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	if !runtimeDNSCacheReady(raw) {
 		return reject("VPN_DNS_CACHE_UNAVAILABLE")
 	}
+	locations, valid := planProxyResources(e.home, e.nodeGraph.configurationID, raw)
+	if !valid {
+		return reject("PROFILE_PROXY_RESOURCE_OWNER_INVALID")
+	}
 	attempt := e.startup.Load()
 	if !attempt.state.CompareAndSwap(startCommitted, startPending) {
 		return reject("RUN_RELOAD_CANCELLED")
@@ -66,6 +70,7 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	e.requests.stop()
 	e.health.stop()
 	e.closeErr = errors.Join(e.closeErr, e.releaseRuleResources())
+	e.cancelProxyResources()
 	if attempt.state.Load() != startPending {
 		return stop("RUN_RELOAD_CANCELLED")
 	}
@@ -86,6 +91,7 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(parsed))
 		return stop("PROFILE_RULE_RESOURCE_OWNER_INVALID")
 	}
+	e.installProxyResources(generation, locations, parsed)
 	e.nodeGraph = &runNodes{configurationID: e.nodeGraph.configurationID, config: parsed}
 	if err := executor.ApplyConfigSuspended(parsed, true); err != nil {
 		e.closeErr = errors.Join(e.closeErr, err)
