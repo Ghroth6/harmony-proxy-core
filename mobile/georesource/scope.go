@@ -27,7 +27,7 @@ func RuntimeCode(err error) string {
 	if errors.As(err, &transfer) {
 		return transfer.code
 	}
-	for _, failure := range []error{ErrRead, ErrWrite, ErrFormat, ErrSource, ErrMatcher} {
+	for _, failure := range []error{ErrRead, ErrWrite, ErrFormat, ErrSource, ErrMatcher, ErrConsentStale} {
 		if errors.Is(err, failure) {
 			return failure.Error()
 		}
@@ -36,6 +36,7 @@ func RuntimeCode(err error) string {
 }
 
 type Settings struct {
+	Owner   string
 	Sources map[Kind]string
 	Loader  string
 	Matcher string
@@ -159,7 +160,10 @@ func (s *Scope) acquire(kind Kind, selector string) error {
 	if err != nil {
 		return err
 	}
-	asset, body, err := store.Acquire(s.ctx, kind, s.settings.Sources[kind], fetchFirst, func(data []byte) error {
+	acquire := func(ctx context.Context, source string) ([]byte, error) {
+		return store.fetchFirst(ctx, s.settings.Owner, kind, source)
+	}
+	asset, body, err := store.Acquire(s.ctx, kind, s.settings.Sources[kind], acquire, func(data []byte) error {
 		candidate, err := geodata.NewPrepared(map[string][]byte{string(kind): data}, s.settings.Loader, s.settings.Matcher)
 		if err != nil {
 			return ErrMatcher
@@ -239,10 +243,24 @@ func checkMatcher(data *geodata.Prepared, kind Kind, selector string) error {
 	return nil
 }
 
-func fetchFirst(ctx context.Context, rawURL string) ([]byte, error) {
+func (s *Store) fetchFirst(ctx context.Context, owner string, kind Kind, rawURL string) ([]byte, error) {
 	// First-required data is needed to construct the routing graph itself.
 	// Use the admitted platform dialer before that graph enters service.
-	result := subscription.FetchThrough(ctx, rawURL, MaxBytes, dialer.NewDialer())
+	var decisionErr error
+	result := subscription.FetchThrough(ctx, rawURL, MaxBytes, dialer.NewDialer(), func(actual subscription.DowngradeConsent) bool {
+		allowed, err := s.authorize(owner, kind, rawURL, actual)
+		decisionErr = err
+		return allowed
+	})
+	if decisionErr != nil {
+		return nil, decisionErr
+	}
+	if result.Code == "HTTP_HTTPS_DOWNGRADE" && owner != "" {
+		actual := subscription.DowngradeConsent{From: result.RedirectFrom, Target: result.RedirectURL}
+		if err := s.record(ctx, owner, kind, rawURL, actual); err != nil {
+			return nil, err
+		}
+	}
 	if result.Code != "" {
 		return nil, downloadFailure{code: "GEO_" + result.Code}
 	}

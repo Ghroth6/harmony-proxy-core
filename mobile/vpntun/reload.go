@@ -76,7 +76,7 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 		return stop("RUN_RELOAD_CANCELLED")
 	}
 	resolver.StoreFakePoolState()
-	if err := e.installGeoResources(generation, raw); err != nil {
+	if err := e.installGeoResources(generation, e.nodeGraph.configurationID, raw); err != nil {
 		return stop("GEO_MATCHER_UNAVAILABLE")
 	}
 	parsed, err := config.ParseRawConfig(raw)

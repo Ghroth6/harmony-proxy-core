@@ -172,29 +172,45 @@ func (s *Store) publish(ctx context.Context, kind Kind, origin, source string, d
 	if err != nil {
 		return Asset{}, ErrWrite
 	}
-	staging := filepath.Join(s.root, "staging")
-	if err := ctx.Err(); err != nil {
+	err = s.writeAtomic(ctx, s.file(kind, origin, source), func(file *os.File) error {
+		return writeAsset(file, header, data)
+	})
+	if err != nil {
 		return Asset{}, err
 	}
+	return asset, nil
+}
+
+func (s *Store) writeAtomic(ctx context.Context, destination string, write func(*os.File) error) error {
+	staging := filepath.Join(s.root, "staging")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(staging, 0o700); err != nil {
-		return Asset{}, ErrWrite
+		return ErrWrite
 	}
 	file, err := os.CreateTemp(staging, "geo-*")
 	if err != nil {
-		return Asset{}, ErrWrite
+		return ErrWrite
 	}
 	defer os.Remove(file.Name())
 	defer file.Close()
-	if err := writeAsset(file, header, data); err != nil {
-		return Asset{}, ErrWrite
+	if err := write(file); err != nil {
+		return ErrWrite
+	}
+	if err := file.Sync(); err != nil {
+		return ErrWrite
+	}
+	if err := file.Close(); err != nil {
+		return ErrWrite
 	}
 	if err := ctx.Err(); err != nil {
-		return Asset{}, err
+		return err
 	}
-	if err := os.Rename(file.Name(), s.file(kind, origin, source)); err != nil {
-		return Asset{}, ErrWrite
+	if err := os.Rename(file.Name(), destination); err != nil {
+		return ErrWrite
 	}
-	return asset, nil
+	return nil
 }
 
 func writeAsset(file *os.File, header, data []byte) error {
@@ -204,13 +220,8 @@ func writeAsset(file *os.File, header, data []byte) error {
 	if _, err := file.Write(header); err != nil {
 		return err
 	}
-	if _, err := file.Write(data); err != nil {
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		return err
-	}
-	return file.Close()
+	_, err := file.Write(data)
+	return err
 }
 
 func (s *Store) read(kind Kind, origin, source string) (Asset, []byte, error) {

@@ -51,16 +51,18 @@ func Fetch(ctx context.Context, rawURL string, maxBytes int64) Result {
 // FetchWithConsent can authorize one exact HTTP transition. A changed secure
 // or cleartext URL gets a fresh challenge before its request leaves the client.
 func FetchWithConsent(ctx context.Context, rawURL string, maxBytes int64, consent *DowngradeConsent) (result Result) {
-	return fetch(ctx, rawURL, maxBytes, consent, nil)
+	authorize := func(actual DowngradeConsent) bool { return consent != nil && *consent == actual }
+	return fetch(ctx, rawURL, maxBytes, authorize, nil)
 }
 
 // FetchThrough acquires a first-required resource when a verified platform
 // network is ready and the new routing graph has not been constructed yet.
-func FetchThrough(ctx context.Context, rawURL string, maxBytes int64, path C.Dialer) Result {
-	return fetch(ctx, rawURL, maxBytes, nil, path)
+// The caller's authorization is checked on the exact hop before dialing.
+func FetchThrough(ctx context.Context, rawURL string, maxBytes int64, path C.Dialer, authorize func(DowngradeConsent) bool) Result {
+	return fetch(ctx, rawURL, maxBytes, authorize, path)
 }
 
-func fetch(ctx context.Context, rawURL string, maxBytes int64, consent *DowngradeConsent, path C.Dialer) (result Result) {
+func fetch(ctx context.Context, rawURL string, maxBytes int64, authorize func(DowngradeConsent) bool, path C.Dialer) (result Result) {
 	result.Route = "none"
 	if maxBytes <= 0 || maxBytes > MaxBodyBytes {
 		result.Code = "HTTP_BODY_LIMIT"
@@ -90,7 +92,8 @@ func fetch(ctx context.Context, rawURL string, maxBytes int64, consent *Downgrad
 			if from == "" || target == "" {
 				return errRedirectURL
 			}
-			if consent != nil && !result.DowngradeUsed && consent.From == from && consent.Target == target {
+			if authorize != nil && !result.DowngradeUsed && ctx.Err() == nil &&
+				authorize(DowngradeConsent{From: from, Target: target}) {
 				result.DowngradeUsed = true
 				return nil
 			}

@@ -5,6 +5,7 @@ package vpntun_test
 import (
 	"bytes"
 	"context"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/geodata/router"
 	"github.com/metacubex/mihomo/mobile/georesource"
 	"github.com/metacubex/mihomo/mobile/protection"
@@ -104,5 +106,93 @@ rules: ['GEOSITE,TEST,REJECT', 'MATCH,DIRECT']
 	assertRejectedThroughHTTP(t, port, newURL)
 	if live := engine.Query(1); live.State != "running" || first.Load() != 1 || ignored.Load() != 0 {
 		t.Fatalf("adoption restarted or downloaded: %+v", live)
+	}
+}
+
+func TestGeoFirstFetchConsentUsesActualStartAndReloadReceipts(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	payload, err := proto.Marshal(&router.GeoSiteList{Entry: []*router.GeoSite{{
+		CountryCode: "TEST", Domain: []*router.Domain{{Type: router.Domain_Domain, Value: "matched.example"}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clearRequests atomic.Int32
+	plaintext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		clearRequests.Add(1)
+		w.Write(payload)
+	}))
+	defer plaintext.Close()
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plaintext.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer secure.Close()
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: secure.Certificate().Raw})
+	trustServer := func() {
+		t.Helper()
+		if err := ca.AddCertificate(string(certificate)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(ca.ResetCertificate)
+
+	port, udp := mixedPortFixture(t)
+	defer udp.Close()
+	settings := func(path string) []byte {
+		return []byte(fmt.Sprintf(`mode: rule
+port: %d
+geox-url:
+  geosite: %s%s
+rules: ['GEOSITE,TEST,REJECT', 'MATCH,DIRECT']
+`, port.Port, secure.URL, path))
+	}
+	publishTestNetwork(t, 1)
+	var gate protection.Gate
+	if gate.InstallDialerHook() != protection.Success {
+		t.Fatal("install socket gate")
+	}
+	engine := vpntun.NewEngine(&gate)
+	t.Cleanup(func() { engine.Stop(2) })
+	const owner = "geo-consent-fixture"
+	options := vpntun.ProxyOptions{Home: home, NetworkGeneration: 1, ConfigurationID: owner}
+	store, err := georesource.NewStore(filepath.Join(home, "geo-resources"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := func() georesource.Challenge {
+		t.Helper()
+		values, err := store.Pending(owner)
+		if err != nil || len(values) != 1 || values[0].Kind != georesource.GeoSite {
+			t.Fatalf("expected a current GeoSite challenge: %+v %v", values, err)
+		}
+		return values[0]
+	}
+
+	trustServer()
+	if start := engine.StartProxy(1, settings("/initial"), options); start.State != "stopped" ||
+		start.Code != "GEO_HTTP_HTTPS_DOWNGRADE" || clearRequests.Load() != 0 {
+		t.Fatalf("startup failed to hand back a choice before plaintext: %+v %d", start, clearRequests.Load())
+	}
+	challenge := pending()
+	if _, err := store.Decide(owner, challenge.ID, "once"); err != nil {
+		t.Fatal(err)
+	}
+	trustServer()
+	if start := engine.StartProxy(2, settings("/initial"), options); start.State != "running" || clearRequests.Load() != 1 {
+		t.Fatalf("explicit retry failed to start the real listener: %+v %d", start, clearRequests.Load())
+	}
+	assertRejectedThroughHTTP(t, port, "http://matched.example/")
+
+	trustServer()
+	reload := engine.Reload(2, 1, settings("/reload"))
+	if reload.Applied || reload.State != "stopped" || reload.Generation != 2 || reload.ProfileRevision != 1 ||
+		reload.Code != "GEO_HTTP_HTTPS_DOWNGRADE" || clearRequests.Load() != 1 {
+		t.Fatalf("reload failed to hand back a changed source before plaintext: %+v %d", reload, clearRequests.Load())
+	}
+	if changed := pending(); changed.ID == challenge.ID || changed.Choice != "" {
+		t.Fatalf("stopped reload carried an obsolete grant: %+v", changed)
 	}
 }

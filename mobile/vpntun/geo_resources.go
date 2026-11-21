@@ -25,9 +25,11 @@ type GeoAdoptRequest struct {
 	Digest          string           `json:"digest"`
 }
 
-func (e *Engine) installGeoResources(generation uint64, raw *config.RawConfig) error {
+func (e *Engine) installGeoResources(generation uint64, configurationID string, raw *config.RawConfig) error {
 	ctx, cancel := context.WithCancel(context.Background())
-	scope, err := georesource.NewScope(ctx, filepath.Join(e.home, "geo-resources"), profile.GeoSettings(raw))
+	settings := profile.GeoSettings(raw)
+	settings.Owner = configurationID
+	scope, err := georesource.NewScope(ctx, filepath.Join(e.home, "geo-resources"), settings)
 	if err != nil {
 		cancel()
 		return err

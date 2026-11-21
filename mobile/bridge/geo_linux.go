@@ -25,11 +25,19 @@ type geoFileRequest struct {
 	Kind   georesource.Kind `json:"kind"`
 	Source string           `json:"source"`
 	Digest string           `json:"digest"`
+	Owner  string           `json:"owner"`
+	ID     string           `json:"id"`
+	Choice string           `json:"choice"`
 }
 
 type geoFileReceipt struct {
 	Code  string             `json:"code"`
 	Asset *georesource.Asset `json:"asset,omitempty"`
+}
+
+type geoConsentReceipt struct {
+	Code       string                  `json:"code"`
+	Challenges []georesource.Challenge `json:"challenges,omitempty"`
 }
 
 //export cb_geo_file_v1
@@ -47,6 +55,15 @@ func cb_geo_file_v1(data *C.uint8_t, size C.uint32_t, command *C.uint8_t, comman
 	store, err := georesource.NewStore(request.Root)
 	if err != nil {
 		return writeReceipt(geoFileReceipt{Code: georesource.ErrWrite.Error()}, output, outputSize)
+	}
+	if request.Action == "pending" || request.Action == "decide" {
+		if size != 0 || request.Kind != "" || request.Source != "" || request.Digest != "" {
+			return 1
+		}
+		return writeReceipt(geoConsent(store, request), output, outputSize)
+	}
+	if request.Owner != "" || request.ID != "" || request.Choice != "" {
+		return 1
 	}
 	input := bytes.NewReader(C.GoBytes(unsafe.Pointer(data), C.int(size)))
 	var asset georesource.Asset
@@ -71,6 +88,21 @@ func cb_geo_file_v1(data *C.uint8_t, size C.uint32_t, command *C.uint8_t, comman
 		return writeReceipt(geoFileReceipt{Code: code}, output, outputSize)
 	}
 	return writeReceipt(geoFileReceipt{Asset: &asset}, output, outputSize)
+}
+
+func geoConsent(store *georesource.Store, request geoFileRequest) geoConsentReceipt {
+	if request.Action == "pending" {
+		if request.ID != "" || request.Choice != "" {
+			return geoConsentReceipt{Code: georesource.ErrConsentStale.Error()}
+		}
+		items, err := store.Pending(request.Owner)
+		return geoConsentReceipt{Code: georesource.RuntimeCode(err), Challenges: items}
+	}
+	item, err := store.Decide(request.Owner, request.ID, request.Choice)
+	if err != nil {
+		return geoConsentReceipt{Code: georesource.RuntimeCode(err)}
+	}
+	return geoConsentReceipt{Challenges: []georesource.Challenge{item}}
 }
 
 //export cb_geo_adopt_v1

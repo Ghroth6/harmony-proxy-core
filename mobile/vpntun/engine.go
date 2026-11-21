@@ -178,7 +178,7 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if !valid {
 		return e.failStart(device, "PROFILE_PROXY_RESOURCE_OWNER_INVALID")
 	}
-	if err := e.installGeoResources(generation, raw); err != nil {
+	if err := e.installGeoResources(generation, options.ConfigurationID, raw); err != nil {
 		return e.failStart(device, "GEO_MATCHER_UNAVAILABLE")
 	}
 	configuration, err := config.ParseRawConfig(raw)
