@@ -62,6 +62,10 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	if !valid {
 		return reject("PROFILE_PROXY_RESOURCE_OWNER_INVALID")
 	}
+	ruleLocations, valid := planRuleResources(e.home, e.nodeGraph.configurationID, raw)
+	if !valid {
+		return reject("PROFILE_RULE_RESOURCE_OWNER_INVALID")
+	}
 	attempt := e.startup.Load()
 	if !attempt.state.CompareAndSwap(startCommitted, startPending) {
 		return reject("RUN_RELOAD_CANCELLED")
@@ -87,10 +91,7 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 		return stop("RUN_RELOAD_CANCELLED")
 	}
 	parsed.Profile.StoreSelected = false
-	if !e.installRuleResources(generation, e.nodeGraph.configurationID, raw, parsed) {
-		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(parsed))
-		return stop("PROFILE_RULE_RESOURCE_OWNER_INVALID")
-	}
+	e.installRuleResources(generation, ruleLocations, parsed)
 	e.installProxyResources(generation, locations, parsed)
 	e.nodeGraph = &runNodes{configurationID: e.nodeGraph.configurationID, config: parsed}
 	if err := executor.ApplyConfigSuspended(parsed, true); err != nil {

@@ -177,6 +177,10 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if !valid {
 		return e.failStart(device, "PROFILE_PROXY_RESOURCE_OWNER_INVALID")
 	}
+	ruleLocations, valid := planRuleResources(e.home, options.ConfigurationID, raw)
+	if !valid {
+		return e.failStart(device, "PROFILE_RULE_RESOURCE_OWNER_INVALID")
+	}
 	configuration, err := config.ParseRawConfig(raw)
 	if err != nil {
 		if errors.Is(err, config.ErrProxyRelease) {
@@ -185,10 +189,7 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 		return e.failStart(device, "VPN_CONFIG_INVALID")
 	}
 	configuration.Profile.StoreSelected = false
-	if !e.installRuleResources(generation, options.ConfigurationID, raw, configuration) {
-		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(configuration))
-		return e.failStart(device, "PROFILE_RULE_RESOURCE_OWNER_INVALID")
-	}
+	e.installRuleResources(generation, ruleLocations, configuration)
 	e.installProxyResources(generation, locations, configuration)
 	e.nodeGraph = &runNodes{configurationID: options.ConfigurationID, config: configuration}
 	e.applied = true

@@ -85,7 +85,11 @@ rule-providers:
     payload: [inline.example]
 rules: ['RULE-SET,remote,REJECT', 'RULE-SET,local,REJECT', 'RULE-SET,fixed,REJECT', 'MATCH,DIRECT']
 `, port.Port, server.URL))
-	if err := os.WriteFile(filepath.Join(home, "local-rules.txt"), []byte("file.example\n"), 0o600); err != nil {
+	root := profile.ReferencedFileRoot(home, "rules-fixture")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "local-rules.txt"), []byte("file.example\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := profile.DecodeRuntime(input)
@@ -221,7 +225,12 @@ func TestRuleProviderMRSUsesNativeParserAndPreservesAcceptedFile(t *testing.T) {
 	if home == "" {
 		return
 	}
-	path := filepath.Join(home, "resource.mrs")
+	const identity = "mrs-fixture"
+	root := profile.ReferencedFileRoot(home, identity)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "resource.mrs")
 	var mrs bytes.Buffer
 	if err := RP.ConvertToMrs([]byte("first.example\n"), P.Domain, P.TextRule, &mrs); err != nil {
 		t.Fatal(err)
@@ -248,7 +257,6 @@ rules: ['RULE-SET,file-mrs,REJECT', 'MATCH,DIRECT']
 	}
 	engine := vpntun.NewEngine(&gate)
 	t.Cleanup(func() { engine.Stop(1) })
-	const identity = "mrs-fixture"
 	if result := engine.StartProxy(1, []byte(text), vpntun.ProxyOptions{Home: home, NetworkGeneration: 1, ConfigurationID: identity}); result.State != "running" {
 		t.Fatalf("start: %+v", result)
 	}
@@ -284,6 +292,63 @@ rules: ['RULE-SET,file-mrs,REJECT', 'MATCH,DIRECT']
 	write([]byte("corrupted source after valid adoption"))
 	if applied := engine.Reload(1, 1, []byte(text)); !applied.Applied || !matches("replacement.example") {
 		t.Fatalf("reopening an unreadable replacement erased adopted MRS: %+v", applied)
+	}
+}
+
+func TestLiveRuleProviderReadsOnlyTheSelectedConfigurationsReferencedFile(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	const first = "configuration-refs-first"
+	const second = "configuration-refs-second"
+	const relative = "owned/rules.txt"
+	write := func(root, domain string) {
+		t.Helper()
+		file := filepath.Join(root, filepath.FromSlash(relative))
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(domain+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(home, "legacy.example")
+	write(profile.ReferencedFileRoot(home, first), "first.example")
+	write(profile.ReferencedFileRoot(home, second), "second.example")
+	address, udp := mixedPortFixture(t)
+	defer udp.Close()
+	input := []byte(fmt.Sprintf(`mode: rule
+port: %d
+rule-providers:
+  file:
+    type: file
+    behavior: domain
+    format: text
+    path: ./%s
+rules: ['RULE-SET,file,REJECT', 'MATCH,DIRECT']
+`, address.Port, relative))
+	var gate protection.Gate
+	if gate.InstallDialerHook() != protection.Success {
+		t.Fatal("install route hook")
+	}
+	publishTestNetwork(t, 1)
+	engine := vpntun.NewEngine(&gate)
+	for index, id := range []string{first, second} {
+		generation := uint64(index + 1)
+		if receipt := engine.StartProxy(generation, input, vpntun.ProxyOptions{Home: home, NetworkGeneration: 1, ConfigurationID: id}); receipt.State != "running" {
+			t.Fatalf("start: %+v", receipt)
+		}
+		defer engine.Stop(generation)
+		for nameIndex, domain := range []string{"first.example", "second.example", "legacy.example"} {
+			match, target := tunnel.Rules()[0].Match(&C.Metadata{Host: domain}, C.RuleMatchHelper{})
+			if (match && target == "REJECT") != (index == nameIndex) {
+				t.Fatalf("profile %d picked the wrong saved rule file for %s", index, domain)
+			}
+		}
+		if stopped := engine.Stop(generation); stopped.State != "stopped" {
+			t.Fatalf("stop: %+v", stopped)
+		}
 	}
 }
 

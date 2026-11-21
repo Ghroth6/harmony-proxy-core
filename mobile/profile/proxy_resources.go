@@ -112,3 +112,19 @@ func ReferencedFileRoot(home, configurationID string) string {
 	digest := sha256.Sum256([]byte(configurationID))
 	return filepath.Join(home, "profile-resources", hex.EncodeToString(digest[:]), "providers")
 }
+
+// BindReferencedFile resolves the file declaration against the app's saved
+// configuration tree. Upstream parsing retains its regular file checks.
+func BindReferencedFile(root string, entry map[string]any) bool {
+	for field, value := range entry {
+		if strings.EqualFold(field, "path") {
+			name, ok := value.(string)
+			if !ok || !filepath.IsLocal(name) || filepath.Clean(name) == "." {
+				return false
+			}
+			entry[field] = filepath.Join(root, name)
+			return true
+		}
+	}
+	return false
+}

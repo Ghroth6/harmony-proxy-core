@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/metacubex/mihomo/component/resource"
 	"github.com/metacubex/mihomo/config"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/mobile/profile"
 	RP "github.com/metacubex/mihomo/rules/provider"
 )
 
@@ -49,27 +51,50 @@ type runRuleResources struct {
 	providers  map[string]P.RuleProvider
 }
 
-func (e *Engine) installRuleResources(generation uint64, configurationID string, raw *config.RawConfig, parsed *config.Config) bool {
-	if len(parsed.RuleProviders) == 0 {
-		return true
+type ruleResourceLocation struct {
+	cachePath string
+	fileRoot  string
+}
+
+func planRuleResources(home, configurationID string, raw *config.RawConfig) (map[string]ruleResourceLocation, bool) {
+	if len(raw.RuleProvider) == 0 {
+		return nil, true
 	}
 	if configurationID == "" || len(configurationID) > 256 {
-		return false
+		return nil, false
 	}
-	fileRoot, err := filepath.EvalSymlinks(e.home)
+	canonicalHome, err := filepath.EvalSymlinks(home)
 	if err != nil {
-		return false
+		return nil, false
 	}
-	caches := make(map[string]string)
-	for name, provider := range parsed.RuleProviders {
-		if provider.VehicleType() == P.HTTP || provider.VehicleType() == P.File {
-			identity, err := json.Marshal([]any{configurationID, name, raw.RuleProvider[name]})
+	fileRoot := profile.ReferencedFileRoot(canonicalHome, configurationID)
+	locations := make(map[string]ruleResourceLocation, len(raw.RuleProvider))
+	for name, entry := range raw.RuleProvider {
+		for key, value := range entry {
+			if !strings.EqualFold(key, "type") || value != "http" && value != "file" {
+				continue
+			}
+			// Source identity uses the original declaration, before binding its
+			// local path to this configuration's saved files.
+			identity, err := json.Marshal([]any{configurationID, name, entry})
 			if err != nil {
-				return false
+				return nil, false
+			}
+			if value == "file" && !profile.BindReferencedFile(fileRoot, entry) {
+				return nil, false
 			}
 			digest := sha256.Sum256(identity)
-			caches[name] = filepath.Join(fileRoot, "rule-providers", hex.EncodeToString(digest[:]), "resource")
+			cache := filepath.Join(canonicalHome, "rule-providers", hex.EncodeToString(digest[:]), "resource")
+			locations[name] = ruleResourceLocation{cachePath: cache, fileRoot: fileRoot}
+			break
 		}
+	}
+	return locations, true
+}
+
+func (e *Engine) installRuleResources(generation uint64, locations map[string]ruleResourceLocation, parsed *config.Config) {
+	if len(parsed.RuleProviders) == 0 {
+		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.ruleResources.Store(&runRuleResources{generation: generation, cancel: cancel, providers: parsed.RuleProviders})
@@ -78,11 +103,10 @@ func (e *Engine) installRuleResources(generation uint64, configurationID string,
 	}
 	for name, provider := range parsed.RuleProviders {
 		if rules, ok := provider.(*RP.RuleSetProvider); ok {
-			cache := caches[name]
-			rules.EnableManagedWithPolicy(ctx, cache, fileRoot, cache+".policy")
+			location := locations[name]
+			rules.EnableManagedWithPolicy(ctx, location.cachePath, location.fileRoot, location.cachePath+".policy")
 		}
 	}
-	return true
 }
 
 func (e *Engine) releaseRuleResources() error {
