@@ -122,7 +122,7 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 
 	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
+	ctx, cancel := context.WithTimeout(r.Context(), time.Millisecond*time.Duration(timeout))
 	defer cancel()
 
 	delay, err := proxy.URLTest(ctx, url, expectedStatus)
@@ -148,10 +148,16 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 }
 
 func unfixedProxy(w http.ResponseWriter, r *http.Request) {
+	unfixProxy(w, r, true)
+}
+
+func unfixProxy(w http.ResponseWriter, r *http.Request, persist bool) {
 	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
 	if selectAble, ok := proxy.Adapter().(outboundgroup.SelectAble); ok && proxy.Type() != C.Selector {
 		selectAble.ForceSet("")
-		cachefile.Cache().SetSelected(proxy.Name(), "")
+		if persist {
+			cachefile.Cache().SetSelected(proxy.Name(), "")
+		}
 		render.NoContent(w, r)
 		return
 	}

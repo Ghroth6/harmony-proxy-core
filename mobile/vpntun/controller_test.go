@@ -6,6 +6,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -15,11 +16,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/config"
 	"github.com/metacubex/mihomo/mobile/protection"
 	"github.com/metacubex/mihomo/mobile/vpntun"
 )
@@ -183,6 +187,58 @@ func TestMobileControllerOwnsActualListenersAndPanel(t *testing.T) {
 		t.Fatalf("controller binding failure status: %+v", status)
 	}
 	assertPortReusable(t, proxy)
+}
+
+func TestUnixCtl(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	var gate protection.Gate
+	if gate.InstallDialerHook() != protection.Success {
+		t.Fatal("native network gate not installed")
+	}
+	engine := vpntun.NewEngine(&gate)
+	publishTestNetwork(t, 1)
+	options := vpntun.ProxyOptions{Home: home, NetworkGeneration: 1}
+	proxy, udp := mixedPortFixture(t)
+	defer udp.Close()
+	base := fmt.Sprintf("port: %d\nrules: ['MATCH,DIRECT']\n", proxy.Port)
+	path := filepath.Join(home, config.MobileUnixControllerSocket)
+	configured := []byte(base + "external-controller-unix: " + config.MobileUnixControllerSocket + "\n")
+	if err := os.WriteFile(path, []byte("existing regular file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if state := engine.StartProxy(1, configured, options); state.State != "stopped" || state.Code != "CONTROLLER_LISTENER_NOT_READY" {
+		t.Fatalf("private socket collision not reported: %+v", state)
+	}
+	assertPortReusable(t, proxy)
+	original, err := os.ReadFile(path)
+	if err != nil || string(original) != "existing regular file" {
+		t.Fatalf("private socket setup changed an existing regular file: %q (%v)", original, err)
+	}
+	if err = os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if state := engine.StartProxy(2, configured, options); state.State != "running" {
+		t.Fatalf("explicit private Unix controller: %+v", state)
+	}
+	t.Cleanup(func() { engine.Stop(2) })
+	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", path)
+		}}}
+	response, err := client.Get("http://unix/version")
+	if err != nil || response.StatusCode != 200 {
+		t.Fatalf("GET via native Unix socket %q: %+v (%v)", path, response, err)
+	}
+	_ = response.Body.Close()
+	if state := engine.Stop(2); state.State != "stopped" {
+		t.Fatalf("stop Unix controller: %+v", state)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("private socket path still occupied after stop: %v", err)
+	}
 }
 
 func TestMobileControllerTLSRollbackAndRetireWebSocketOnReload(t *testing.T) {

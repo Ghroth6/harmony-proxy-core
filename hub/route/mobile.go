@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/chi"
@@ -30,7 +33,7 @@ func BindMobileController(cfg *config.Config, home string,
 	withRun func(func()) bool, selectNode func(string, string) string,
 ) (*MobileController, error) {
 	addresses := cfg.Controller
-	if addresses.ExternalController == "" && addresses.ExternalControllerTLS == "" {
+	if addresses.ExternalController == "" && addresses.ExternalControllerTLS == "" && addresses.ExternalControllerUnix == "" {
 		return nil, nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -58,7 +61,47 @@ func BindMobileController(cfg *config.Config, home string,
 			return nil, errors.Join(err, c.Close())
 		}
 	}
+	if addresses.ExternalControllerUnix != "" {
+		if addresses.ExternalControllerUnix != config.MobileUnixControllerSocket {
+			return nil, errors.Join(errors.New("invalid private Unix controller path"), c.Close())
+		}
+		unix, err := listenMobileUnix(filepath.Join(home, config.MobileUnixControllerSocket))
+		if err != nil {
+			return nil, errors.Join(err, c.Close())
+		}
+		c.listeners = append(c.listeners, unix)
+	}
 	return c, nil
+}
+
+func listenMobileUnix(path string) (*net.UnixListener, error) {
+	if existing, err := os.Lstat(path); err == nil {
+		if existing.Mode()&os.ModeSocket == 0 {
+			return nil, errors.New("private Unix controller path is occupied")
+		}
+		conn, err := net.DialTimeout("unix", path, 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return nil, errors.New("private Unix controller is already listening")
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, err
+		}
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return nil, err
+	}
+	l.SetUnlinkOnClose(true)
+	if err := os.Chmod(path, 0o600); err != nil {
+		return nil, errors.Join(err, l.Close())
+	}
+	return l, nil
 }
 
 func (c *MobileController) bind(address string, secure bool, cfg *config.Config) error {
@@ -149,12 +192,16 @@ func mobileRouter(cfg *config.Controller, panel *mobilePanel,
 		r.Get("/memory", memory)
 		r.Get("/group", getGroups)
 		r.With(parseProxyName, findProxyByName).Get("/group/{name}", getGroup)
+		r.With(parseProxyName, findProxyByName).Get("/group/{name}/delay", mobileGroupDelay)
 		r.Get("/proxies", getProxies)
 		r.With(parseProxyName, findProxyByName).Get("/proxies/{name}", getProxy)
+		r.With(parseProxyName, findProxyByName).Get("/proxies/{name}/delay", getProxyDelay)
 		r.Put("/proxies/{name}", mobileSelect(withRun, selectNode))
-		r.Get("/providers/proxies", getProviders)
-		r.With(parseProviderName, findProviderByName).Get("/providers/proxies/{providerName}", getProvider)
-		r.Get("/providers/rules", getRuleProviders)
+		r.With(parseProxyName, findProxyByName).Delete("/proxies/{name}", mobileMutation(withRun, mobileUnfixProxy))
+		r.Mount("/providers/proxies", proxyProviderRouter())
+		r.Mount("/providers/rules", ruleProviderRouter())
+		r.Mount("/dns", dnsRouter())
+		r.Mount("/storage", storageRouter())
 		r.Get("/connections", getConnections)
 		r.Delete("/connections", mobileMutation(withRun, closeAllConnections))
 		r.Delete("/connections/{id}", mobileMutation(withRun, closeConnection))
@@ -163,6 +210,14 @@ func mobileRouter(cfg *config.Controller, panel *mobilePanel,
 		r.Post("/upgrade/ui", panel.update)
 	})
 	return router
+}
+
+func mobileGroupDelay(w http.ResponseWriter, r *http.Request) {
+	groupDelay(w, r, false)
+}
+
+func mobileUnfixProxy(w http.ResponseWriter, r *http.Request) {
+	unfixProxy(w, r, false)
 }
 
 func mobileMutation(withRun func(func()) bool, handler http.HandlerFunc) http.HandlerFunc {
