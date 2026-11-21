@@ -138,6 +138,10 @@ func proxyConstructorDeferral(proxies []map[string]any) string {
 				"allowed-ips", "reserved", "mtu", "workers", "persistent-keepalive", "peers") {
 				return "PROFILE_ADAPTER_DEFERRED"
 			}
+		case "tailscale":
+			if !baseOutboundFields(proxy, "hostname", "auth-key", "control-url", "state-dir", "ephemeral", "accept-routes") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
 		case "easytier":
 			if easyTierUDPRequested(proxy) {
 				return "PROFILE_EASYTIER_UDP_DEFERRED"
