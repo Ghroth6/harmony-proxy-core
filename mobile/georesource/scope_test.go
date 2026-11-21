@@ -1,0 +1,175 @@
+package georesource_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"sync/atomic"
+	"testing"
+
+	"github.com/metacubex/mihomo/component/geodata/router"
+	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/mobile/georesource"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestFirstRequiredGeoFetchesOnlyMissingSourceAndCanReplaceTheRealMatcher(t *testing.T) {
+	old := siteData(t, "first.example")
+	next := siteData(t, "second.example")
+	var calls, unneeded atomic.Int32
+	var fail atomic.Bool
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/site" {
+			unneeded.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		if fail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Write(old)
+	}))
+	defer source.Close()
+	storeRoot := t.TempDir()
+	store, err := georesource.NewStore(storeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	settings := georesource.Settings{Loader: "standard", Matcher: "succinct",
+		Sources: map[georesource.Kind]string{georesource.GeoSite: source.URL + "/site", georesource.ASN: source.URL + "/asn"}}
+	scope, err := georesource.NewScope(ctx, storeRoot, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scope.Close()
+	parse := georesource.Parser(scope, false)
+	structural := georesource.Parser(nil, false)
+	if _, err := structural("GEOSITE", "TEST", "REJECT", nil, nil); err != nil || calls.Load() != 0 {
+		t.Fatal("candidate check triggered resource acquisition")
+	}
+	fail.Store(true)
+	if _, err := parse("GEOSITE", "TEST", "REJECT", nil, nil); err == nil {
+		t.Fatal("failure status supplied data")
+	}
+	if _, _, err := store.Current(georesource.GeoSite, source.URL+"/site"); !errors.Is(err, georesource.ErrMissing) {
+		t.Fatalf("failed acquisition was published: %v", err)
+	}
+	fail.Store(false)
+	rule, err := parse("GEOSITE", "TEST", "REJECT", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matches := func(domain string) bool {
+		hit, target := rule.Match(&C.Metadata{Host: domain}, C.RuleMatchHelper{})
+		return hit && target == "REJECT"
+	}
+	if calls.Load() != 2 || unneeded.Load() != 0 || !matches("a.first.example") || matches("second.example") {
+		t.Fatal("first acquisition did not build the expected matcher")
+	}
+	second, err := georesource.NewScope(ctx, storeRoot, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	secondRule, err := georesource.Parser(second, false)("GEOSITE", "TEST", "DIRECT", nil, nil)
+	if err != nil || calls.Load() != 2 {
+		t.Fatal("re-open re-acquired an available resource", err)
+	}
+	imported, err := store.Import(ctx, georesource.GeoSite, bytes.NewReader(next))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied := scope.Adopt(georesource.GeoSite, imported.Digest); applied.State != "applied" || applied.Asset != imported {
+		t.Fatalf("actual adopted version: %+v", applied)
+	}
+	if matches("first.example") || !matches("b.second.example") {
+		t.Fatal("existing active rule did not change source bytes")
+	}
+	if hit, _ := secondRule.Match(&C.Metadata{Host: "second.example"}, C.RuleMatchHelper{}); hit {
+		t.Fatal("adoption changed another scope's matcher")
+	}
+	distinct, err := proto.Marshal(&router.GeoSiteList{Entry: []*router.GeoSite{{
+		CountryCode: "OTHER", Domain: []*router.Domain{{Type: router.Domain_Domain, Value: "mismatch.example"}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badForCurrent, err := store.Import(ctx, georesource.GeoSite, bytes.NewReader(distinct))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := scope.Adopt(georesource.GeoSite, badForCurrent.Digest); result.State != "failed" || !matches("second.example") {
+		t.Fatalf("failed replacement retired the old matcher: %+v", result)
+	}
+	if result := scope.Adopt(georesource.GeoSite, imported.Digest); result.Code != "GEO_SAVED_VERSION_CHANGED" {
+		t.Fatalf("old saved version was re-adopted: %+v", result)
+	}
+}
+
+func TestGeoIPAndBothMMDBReadersConsumeSelectedContent(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := georesource.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	install := func(kind georesource.Kind, body []byte) georesource.Asset {
+		t.Helper()
+		entry, err := store.Import(ctx, kind, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entry
+	}
+	for _, item := range []struct {
+		kind georesource.Kind
+		body []byte
+	}{
+		{georesource.GeoIP, ipData(t, "192.0.2.0")},
+		{georesource.Country, fixtureMMDB("sing-geoip", []byte{0x42, 'z', 'z'})},
+		{georesource.ASN, fixtureMMDB("GeoLite2-ASN", asnRecord())},
+	} {
+		install(item.kind, item.body)
+	}
+	scope, err := georesource.NewScope(ctx, root, georesource.Settings{Loader: "standard"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scope.Close()
+	for _, item := range []struct {
+		kind, selector string
+		protobuf       bool
+	}{
+		{"GEOIP", "TEST", true},
+		{"GEOIP", "ZZ", false},
+		{"IP-ASN", "64512", false},
+	} {
+		rule, err := georesource.Parser(scope, item.protobuf)(item.kind, item.selector, "REJECT", []string{"no-resolve"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metadata := &C.Metadata{DstIP: netip.MustParseAddr("192.0.2.1")}
+		match, target := rule.Match(metadata, C.RuleMatchHelper{})
+		if !match || target != "REJECT" {
+			t.Fatalf("actual %s lookup for %s evaluated %t/%q", item.kind, item.selector, match, target)
+		}
+		if item.selector == "ZZ" {
+			imported := install(georesource.Country, fixtureMMDB("sing-geoip", []byte{0x42, 'x', 'x'}))
+			result := scope.Adopt(georesource.Country, imported.Digest)
+			match, _ := rule.Match(metadata, C.RuleMatchHelper{})
+			if result.State != "applied" || match {
+				t.Fatal("MMDB reader did not actually change")
+			}
+		}
+	}
+	unused := install(georesource.GeoSite, siteData(t, "unused.example"))
+	if receipt := scope.Adopt(georesource.GeoSite, unused.Digest); receipt.State != "unused" {
+		t.Fatalf("unused database import was treated as active: %+v", receipt)
+	}
+}

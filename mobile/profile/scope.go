@@ -5,10 +5,7 @@ import (
 	"strings"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
-	"github.com/metacubex/mihomo/common/orderedmap"
 	"github.com/metacubex/mihomo/config"
-	C "github.com/metacubex/mihomo/constant"
-	RC "github.com/metacubex/mihomo/rules/common"
 )
 
 // ParseDeferral describes which upstream parse paths still need an isolated
@@ -16,18 +13,6 @@ import (
 // later preparation and must not be classified as invalid here.
 func ParseDeferral(raw *config.RawConfig) string {
 	if len(raw.ProxyProvider) != 0 || RuleResourceDeferral(raw) != "" {
-		return "PROFILE_RESOURCE_DEFERRED"
-	}
-	if resourceRulesWithProviders(raw.Rule, raw.RuleProvider) {
-		return "PROFILE_RESOURCE_DEFERRED"
-	}
-	for _, rules := range raw.SubRules {
-		if resourceRules(rules) {
-			return "PROFILE_RESOURCE_DEFERRED"
-		}
-	}
-	if resourceDNS(raw) || resourceNames(raw.Sniffer.ForceDomain) || resourceNames(raw.Sniffer.SkipDomain) ||
-		resourceNames(raw.Sniffer.SkipSrcAddress) || resourceNames(raw.Sniffer.SkipDstAddress) {
 		return "PROFILE_RESOURCE_DEFERRED"
 	}
 	for _, proxy := range raw.Proxy {
@@ -173,59 +158,4 @@ func createsSnellPool(proxy map[string]any) bool {
 		}
 	}
 	return false
-}
-
-func resourceDNS(raw *config.RawConfig) bool {
-	dns := raw.DNS
-	if len(dns.Fallback) != 0 && (dns.FallbackFilter.GeoIP || len(dns.FallbackFilter.GeoSite) != 0) {
-		return true
-	}
-	if dns.EnhancedMode == C.DNSFakeIP {
-		if dns.FakeIPFilterMode == C.FilterRule {
-			if resourceRules(dns.FakeIPFilter) {
-				return true
-			}
-		} else if resourceNames(dns.FakeIPFilter) {
-			return true
-		}
-	}
-	for _, policy := range []*orderedmap.OrderedMap[string, any]{dns.NameServerPolicy, dns.ProxyServerNameserverPolicy} {
-		for entry := policy.Oldest(); entry != nil; entry = entry.Next() {
-			if usesResource(entry.Key) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func resourceRules(rules []string) bool {
-	return resourceRulesWithProviders(rules, nil)
-}
-
-func resourceRulesWithProviders(rules []string, providers map[string]map[string]any) bool {
-	for _, rule := range rules {
-		kind, payload, _, _ := RC.ParseRulePayload(rule, true)
-		if kind == "RULE-SET" && providers[payload] != nil {
-			continue
-		}
-		if config.RuleRequiresResource(kind) {
-			return true
-		}
-	}
-	return false
-}
-
-func resourceNames(names []string) bool {
-	for _, name := range names {
-		if usesResource(name) {
-			return true
-		}
-	}
-	return false
-}
-
-func usesResource(name string) bool {
-	key, _, _ := strings.Cut(strings.ToLower(name), ":")
-	return key == "geosite" || key == "geoip" || key == "rule-set"
 }

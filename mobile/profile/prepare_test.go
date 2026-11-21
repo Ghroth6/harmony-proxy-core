@@ -53,15 +53,21 @@ func TestPrepareDefersResourceSideEffects(t *testing.T) {
 	defer remote.Close()
 	root := t.TempDir()
 	provider := []byte(fmt.Sprintf("proxy-providers:\n  remote:\n    type: http\n    url: %s\n    path: ./remote.yaml\nrules: [\"MATCH,DIRECT\"]\n", remote.URL))
-	cases := [][]byte{provider,
-		[]byte("rules: [\"AND,((GEOIP,CN),(NETWORK,TCP)),DIRECT\"]\n"),
-		[]byte("dns:\n  nameserver-policy:\n    geosite:cn: [1.1.1.1]\n"),
+	result := profile.Prepare("unowned-provider", provider, root)
+	if result.State != "deferred" || result.Code != "PROFILE_RESOURCE_DEFERRED" {
+		t.Fatalf("admitted an unowned provider: %+v", result)
 	}
-	for index, input := range cases {
-		result := profile.Prepare(fmt.Sprint(index), input, root)
-		if result.State != "deferred" || result.Code != "PROFILE_RESOURCE_DEFERRED" {
-			t.Fatalf("case %d admitted external state or networking: %+v", index, result)
-		}
+	logic := profile.Prepare("geo-logic", []byte("geodata-mode: false\nrules: [\"AND,((GEOIP,CN),(NETWORK,TCP)),DIRECT\"]\n"), root)
+	if logic.State != "ready" || len(logic.PackageGeo) != 1 || logic.PackageGeo[0] != "mmdb" {
+		t.Fatalf("nested GEO matcher was not scoped to Country: %+v", logic)
+	}
+	inactive := profile.Prepare("inactive-dns", []byte("dns:\n  nameserver-policy:\n    geosite:cn: [1.1.1.1]\n"), root)
+	if inactive.State != "ready" || len(inactive.PackageGeo) != 0 {
+		t.Fatalf("inactive DNS incorrectly demanded an asset: %+v", inactive)
+	}
+	active := profile.Prepare("active-dns", []byte("dns:\n  enable: true\n  nameserver: ['system://']\n  nameserver-policy:\n    geosite:cn: [1.1.1.1]\n"), root)
+	if active.State != "ready" || len(active.PackageGeo) != 1 || active.PackageGeo[0] != "geosite" {
+		t.Fatalf("active DNS demand: %+v", active)
 	}
 	available := profile.Prepare("static", []byte("proxies:\n  - name: local\n    type: http\n    server: 127.0.0.1\n    port: 12345\nproxy-groups:\n  - name: configured\n    type: select\n    proxies: [local, DIRECT]\nrules: [\"MATCH,configured\"]\n"), root)
 	if available.State != "ready" || available.Code != "" {

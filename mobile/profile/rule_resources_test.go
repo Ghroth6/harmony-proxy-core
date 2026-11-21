@@ -39,7 +39,7 @@ rules: ['RULE-SET,remote,REJECT', 'RULE-SET,local,REJECT', 'RULE-SET,fixed,REJEC
 	}
 	for _, candidate := range []string{
 		strings.Replace(input, "rules/local.mrs", "../external.mrs", 1),
-		strings.Replace(input, "DOMAIN,example.test", "GEOSITE,controlled-unknown", 1),
+		strings.Replace(input, "DOMAIN,example.test", "RULE-SET,other-provider", 1),
 	} {
 		if checked := profile.Prepare("unowned-rule-resource", []byte(candidate), root); checked.State != "deferred" || checked.Code != "PROFILE_RESOURCE_DEFERRED" {
 			t.Fatalf("unowned external resource reached preparation: %+v", checked)

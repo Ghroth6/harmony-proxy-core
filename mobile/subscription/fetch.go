@@ -13,6 +13,7 @@ import (
 
 	"github.com/metacubex/http"
 	clashHTTP "github.com/metacubex/mihomo/component/http"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/tls"
 )
 
@@ -50,6 +51,16 @@ func Fetch(ctx context.Context, rawURL string, maxBytes int64) Result {
 // FetchWithConsent can authorize one exact HTTP transition. A changed secure
 // or cleartext URL gets a fresh challenge before its request leaves the client.
 func FetchWithConsent(ctx context.Context, rawURL string, maxBytes int64, consent *DowngradeConsent) (result Result) {
+	return fetch(ctx, rawURL, maxBytes, consent, nil)
+}
+
+// FetchThrough acquires a first-required resource when a verified platform
+// network is ready and the new routing graph has not been constructed yet.
+func FetchThrough(ctx context.Context, rawURL string, maxBytes int64, path C.Dialer) Result {
+	return fetch(ctx, rawURL, maxBytes, nil, path)
+}
+
+func fetch(ctx context.Context, rawURL string, maxBytes int64, consent *DowngradeConsent, path C.Dialer) (result Result) {
 	result.Route = "none"
 	if maxBytes <= 0 || maxBytes > MaxBodyBytes {
 		result.Code = "HTTP_BODY_LIMIT"
@@ -105,8 +116,13 @@ func FetchWithConsent(ctx context.Context, rawURL string, maxBytes int64, consen
 		}
 	}()
 
+	options := []clashHTTP.Option{policy}
+	if path != nil {
+		options = append(options, clashHTTP.WithDialer(path))
+		usedDirect.Store(true)
+	}
 	response, err := clashHTTP.HttpRequest(ctx, target.String(), http.MethodGet,
-		http.Header{"User-Agent": {"clashoh"}}, nil, policy)
+		http.Header{"User-Agent": {"clashoh"}}, nil, options...)
 	if err != nil {
 		if response != nil {
 			result.HTTPStatus = response.StatusCode

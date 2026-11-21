@@ -64,6 +64,7 @@ type Engine struct {
 	nodeGraph       *runNodes
 	nodeStore       NodePreferenceStore
 	ruleResources   atomic.Pointer[runRuleResources]
+	geoResources    atomic.Pointer[runGeoResources]
 	// One activation fence survives for the run so Stop can reject any later
 	// replacement even while it waits for the engine mutex.
 	startup atomic.Pointer[startup]
@@ -168,12 +169,15 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if !runtimeDNSCacheReady(raw) {
 		return e.failStart(device, "VPN_DNS_CACHE_UNAVAILABLE")
 	}
+	if err := e.installGeoResources(generation, raw); err != nil {
+		return e.failStart(device, "GEO_MATCHER_UNAVAILABLE")
+	}
 	configuration, err := config.ParseRawConfig(raw)
 	if err != nil {
 		if errors.Is(err, config.ErrProxyRelease) {
 			e.closeErr = errors.Join(e.closeErr, err)
 		}
-		return e.failStart(device, "VPN_CONFIG_INVALID")
+		return e.failStart(device, geoRuntimeCode(err, "VPN_CONFIG_INVALID"))
 	}
 	configuration.Profile.StoreSelected = false
 	if !e.installRuleResources(generation, options.ConfigurationID, raw, configuration) {
@@ -265,6 +269,9 @@ func (e *Engine) Stop(generation uint64) Snapshot {
 	if resources := e.ruleResources.Load(); resources != nil && resources.generation == generation {
 		resources.cancel()
 	}
+	if resources := e.geoResources.Load(); resources != nil && resources.generation == generation {
+		resources.cancel()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if generation == 0 || generation != e.last.Generation {
@@ -283,6 +290,7 @@ func (e *Engine) stopLocked(code string) Snapshot {
 		tunnel.OnSuspend()
 	}
 	e.closeErr = errors.Join(e.closeErr, e.releaseRuleResources())
+	e.closeErr = errors.Join(e.closeErr, e.releaseGeoResources())
 	e.requests.stop()
 	protectionResult := e.protected.Unregister(e.last.Generation)
 	if e.transport != nil {

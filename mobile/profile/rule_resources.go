@@ -57,7 +57,7 @@ func RuleResourceDeferral(raw *config.RawConfig) string {
 func rulePayloadUsesOtherResources(payload any) bool {
 	usesResource := func(line string) bool {
 		kind, _, _, _ := RC.ParseRulePayload(line, false)
-		return config.RuleRequiresResource(kind)
+		return config.RuleRequiresResource(kind) && !config.IsGeoRule(kind)
 	}
 	switch lines := payload.(type) {
 	case []string:
