@@ -49,6 +49,9 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	if err != nil {
 		return reject("RUN_RELOAD_CONFIG_INVALID")
 	}
+	if code := profile.BindZeroTierPlanets(raw, profile.MaterialScope{RuntimeHome: e.home, ConfigurationID: e.nodeGraph.configurationID}); code != "" {
+		return reject(code)
+	}
 	if code := profile.ParseDeferral(raw); code != "" {
 		return reject(code)
 	}

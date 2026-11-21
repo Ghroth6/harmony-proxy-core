@@ -30,7 +30,11 @@ var prepareMu sync.Mutex
 // Prepare checks the actual parser without applying the resulting config.
 // The process is dedicated to preparation, and the caller provides its own
 // private writable root. Each successful admission gets a fresh directory.
-func Prepare(operationID string, input []byte, preparationRoot string) (receipt Receipt) {
+func Prepare(operationID string, input []byte, preparationRoot string) Receipt {
+	return PrepareScoped(operationID, input, preparationRoot, MaterialScope{})
+}
+
+func PrepareScoped(operationID string, input []byte, preparationRoot string, scope MaterialScope) (receipt Receipt) {
 	digest := sha256.Sum256(input)
 	receipt = Receipt{
 		SchemaVersion: 1, OperationID: operationID,
@@ -60,6 +64,13 @@ func Prepare(operationID string, input []byte, preparationRoot string) (receipt 
 		receipt.State, receipt.Code = "invalid", "PROFILE_FORMAT_INVALID"
 		if errors.Is(err, ErrTransparentListener) {
 			receipt.Code = "PROFILE_TRANSPARENT_LISTENER_UNSUPPORTED"
+		}
+		return receipt
+	}
+	if code := BindZeroTierPlanets(raw, scope); code != "" {
+		receipt.State, receipt.Code = "deferred", code
+		if code == "PROFILE_ZEROTIER_PLANET_INVALID" || code == "PROFILE_ZEROTIER_NETWORK_INVALID" {
+			receipt.State = "invalid"
 		}
 		return receipt
 	}

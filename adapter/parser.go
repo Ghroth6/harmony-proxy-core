@@ -210,7 +210,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		}
 		proxy, err = outbound.NewTailscale(*tailscaleOption)
 	case "zerotier":
-		zeroTierOption := &outbound.ZeroTierOption{BasicOption: basicOption}
+		zeroTierOption := &outbound.ZeroTierOption{BasicOption: basicOption, ReadPlanet: opt.ReadZeroTierPlanet}
 		err = decoder.Decode(mapping, zeroTierOption)
 		if err != nil {
 			break
@@ -253,6 +253,8 @@ type proxyOption struct {
 	DialerForAPI C.Dialer
 	TunnelForAPI C.Tunnel
 	ProviderName string
+
+	ReadZeroTierPlanet func(string) ([]byte, error)
 }
 
 func applyProxyOptions(options ...ProxyOption) proxyOption {
@@ -264,6 +266,10 @@ func applyProxyOptions(options ...ProxyOption) proxyOption {
 }
 
 type ProxyOption func(opt *proxyOption)
+
+func WithZeroTierPlanetReader(read func(string) ([]byte, error)) ProxyOption {
+	return func(opt *proxyOption) { opt.ReadZeroTierPlanet = read }
+}
 
 func WithDialerForAPI(dialer C.Dialer) ProxyOption {
 	return func(opt *proxyOption) {

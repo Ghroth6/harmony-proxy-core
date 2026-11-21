@@ -16,6 +16,13 @@ int32_t cb_profile_prepare_v1(uint8_t *configuration, uint32_t configuration_siz
     uint8_t *preparation_root, uint32_t preparation_root_size,
     uint8_t **output, uint32_t *output_size);
 
+// The control JSON supplies preparationRoot, runtimeHome and configurationId.
+// Preparation reads referenced material from the selected configuration's
+// private reference directory. Release the JSON receipt with cb_free_v1.
+int32_t cb_profile_prepare_scoped_v1(uint8_t *configuration, uint32_t configuration_size,
+    uint8_t *operation, uint32_t operation_size,
+    uint8_t *control, uint32_t control_size, uint8_t **output, uint32_t *output_size);
+
 #ifdef __cplusplus
 }
 #endif

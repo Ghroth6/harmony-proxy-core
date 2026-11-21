@@ -127,6 +127,8 @@ type ZeroTierOption struct {
 	Orbit             []ZeroTierOrbitOption `proxy:"orbit,omitempty"`
 	RemoteTraceTarget string                `proxy:"remote-trace-target,omitempty"`
 	RemoteTraceLevel  uint64                `proxy:"remote-trace-level,omitempty"`
+
+	ReadPlanet func(string) ([]byte, error) `proxy:"-"`
 }
 
 type ZeroTierOrbitOption struct {
@@ -224,11 +226,17 @@ func NewZeroTier(option ZeroTierOption) (*ZeroTier, error) {
 	}
 	var planet *ZT.World
 	if option.Planet != "" {
-		option.Planet = C.Path.Resolve(option.Planet)
-		if !C.Path.IsSafePath(option.Planet) {
-			return nil, C.Path.ErrNotSafePath(option.Planet)
+		var readErr error
+		var data []byte
+		if option.ReadPlanet != nil {
+			data, readErr = option.ReadPlanet(option.Planet)
+		} else {
+			option.Planet = C.Path.Resolve(option.Planet)
+			if !C.Path.IsSafePath(option.Planet) {
+				return nil, C.Path.ErrNotSafePath(option.Planet)
+			}
+			data, readErr = os.ReadFile(option.Planet)
 		}
-		data, readErr := os.ReadFile(option.Planet)
 		if readErr != nil {
 			return nil, fmt.Errorf("read ZeroTier planet: %w", readErr)
 		}
@@ -238,6 +246,7 @@ func NewZeroTier(option ZeroTierOption) (*ZeroTier, error) {
 		}
 		planet = &world
 	}
+	option.ReadPlanet = nil
 	orbits := make([]zeroTierOrbit, 0, len(option.Orbit))
 	seenWorlds := make(map[uint64]struct{}, len(option.Orbit))
 	for _, orbit := range option.Orbit {
