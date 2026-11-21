@@ -27,6 +27,7 @@ func DecodeRuntime(input []byte) (*config.RawConfig, error) {
 		return nil, ErrTransparentListener
 	}
 	raw.MobileRuleResources = true
+	raw.MobileProxyResources = true
 	raw.Interface, raw.RoutingMark = "", 0
 	raw.Tun.Enable, raw.Tun.AutoRoute, raw.Tun.AutoDetectInterface = false, false, false
 	kept := make([]map[string]any, 0, len(raw.Listeners))

@@ -63,6 +63,8 @@ type EasyTierOption struct {
 	DHCP                bool     `proxy:"dhcp,omitempty"`
 	Peers               []string `proxy:"peers,omitempty"`
 	Listeners           []string `proxy:"listeners,omitempty"`
+	STUNServers         []string `proxy:"stun-servers,omitempty"`
+	STUNServersV6       []string `proxy:"stun-servers-v6,omitempty"`
 	NoListener          *bool    `proxy:"no-listener,omitempty"`
 	MappedListeners     []string `proxy:"mapped-listeners,omitempty"`
 	ExitNodes           []string `proxy:"exit-nodes,omitempty"`
@@ -101,6 +103,8 @@ func (o EasyTierOption) structuredConfig() easytier.Config {
 		DHCP:                o.DHCP,
 		Peers:               o.Peers,
 		Listeners:           o.Listeners,
+		STUNServers:         o.STUNServers,
+		STUNServersV6:       o.STUNServersV6,
 		NoListener:          o.NoListener,
 		MappedListeners:     o.MappedListeners,
 		ExitNodes:           o.ExitNodes,

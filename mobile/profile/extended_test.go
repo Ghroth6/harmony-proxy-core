@@ -20,6 +20,7 @@ func TestExtendedTransportPreparationUsesOwnedConstructors(t *testing.T) {
 		{"mieru", "type: mieru, transport: TCP, username: fixture, password: fixture"},
 		{"sudoku", "type: sudoku, key: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
 		{"trusttunnel", "type: trusttunnel, username: fixture, password: fixture"},
+		{"wireguard", "type: wireguard, ip: 198.18.117.10, private-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=, public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

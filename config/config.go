@@ -406,6 +406,7 @@ type RawConfig struct {
 	MobileRuleResources           bool                    `yaml:"-" json:"-"`
 	MobileGeo                     RC.ParseRuleFunc        `yaml:"-" json:"-"`
 	MobileGeoInactive             RC.ParseRuleFunc        `yaml:"-" json:"-"`
+	MobileProxyResources          bool                    `yaml:"-" json:"-"`
 	Port                          int                     `yaml:"port" json:"port"`
 	SocksPort                     int                     `yaml:"socks-port" json:"socks-port"`
 	RedirPort                     int                     `yaml:"redir-port" json:"redir-port"`
@@ -988,13 +989,17 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	}
 
 	var AllProviders []string
+	parseProvider := provider.ParseProxyProvider
+	if cfg.MobileProxyResources {
+		parseProvider = provider.ParseScopedProxyProvider
+	}
 	// parse and initial providers
 	for name, mapping := range providersConfig {
 		if name == provider.ReservedName {
 			return nil, nil, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
 		}
 
-		pd, err := provider.ParseProxyProvider(name, mapping, T.Tunnel)
+		pd, err := parseProvider(name, mapping, T.Tunnel)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse proxy provider %s error: %w", name, err)
 		}

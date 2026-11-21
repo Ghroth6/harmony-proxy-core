@@ -70,6 +70,10 @@ func (f *Fetcher[V]) EnableManagedWithPolicy(owner context.Context, httpCachePat
 	}
 }
 
+func (f *Fetcher[V]) Managed() bool {
+	return f.managed != nil
+}
+
 func (f *Fetcher[V]) ManagedStatus() ManagedStatus {
 	f.loadBufMutex.Lock()
 	defer f.loadBufMutex.Unlock()

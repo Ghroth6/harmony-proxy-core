@@ -12,10 +12,24 @@ import (
 // resource or owned-worker contract. Those inputs remain valid candidates for
 // later preparation and must not be classified as invalid here.
 func ParseDeferral(raw *config.RawConfig) string {
-	if len(raw.ProxyProvider) != 0 || RuleResourceDeferral(raw) != "" {
+	if ProxyResourceDeferral(raw) != "" || RuleResourceDeferral(raw) != "" {
 		return "PROFILE_RESOURCE_DEFERRED"
 	}
-	for _, proxy := range raw.Proxy {
+	if code := proxyConstructorDeferral(raw.Proxy); code != "" {
+		return code
+	}
+	for _, group := range raw.ProxyGroup {
+		switch group["type"] {
+		case "select", "url-test", "fallback", "load-balance":
+		default:
+			return "PROFILE_ADAPTER_DEFERRED"
+		}
+	}
+	return ""
+}
+
+func proxyConstructorDeferral(proxies []map[string]any) string {
+	for _, proxy := range proxies {
 		switch proxy["type"] {
 		case "direct", "dns", "reject", "rematch":
 		case "http", "socks5":
@@ -104,18 +118,39 @@ func ParseDeferral(raw *config.RawConfig) string {
 				!baseOutboundFields(proxy, "network", "private-key", "public-key", "sni", "handshake-timeout", "skip-cert-verify") {
 				return "PROFILE_ADAPTER_DEFERRED"
 			}
-		default:
-			return "PROFILE_ADAPTER_DEFERRED"
-		}
-	}
-	for _, group := range raw.ProxyGroup {
-		switch group["type"] {
-		case "select", "url-test", "fallback", "load-balance":
+		case "wireguard":
+			if !baseOutboundFields(proxy, "ip", "ipv6", "private-key", "public-key", "pre-shared-key", "ip-stack",
+				"allowed-ips", "reserved", "mtu", "workers", "persistent-keepalive", "peers") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "easytier":
+			if easyTierUDPRequested(proxy) {
+				return "PROFILE_EASYTIER_UDP_DEFERRED"
+			}
+			if !baseOutboundFields(proxy, "network-name", "network-secret", "hostname", "ipv4", "dhcp", "peers",
+				"listeners", "no-listener", "stun-servers", "stun-servers-v6", "disable-p2p", "enable-encryption", "accept-dns") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "openvpn":
+			if !baseOutboundFields(proxy, "proto", "dev", "ca", "cert", "key", "cipher", "data-ciphers",
+				"data-ciphers-fallback", "auth", "username", "password", "ip-stack", "mtu", "handshake-timeout",
+				"tls-auth", "key-direction", "tls-crypt", "tls-crypt-v2", "tran-window") {
+				return "PROFILE_ADAPTER_DEFERRED"
+			}
 		default:
 			return "PROFILE_ADAPTER_DEFERRED"
 		}
 	}
 	return ""
+}
+
+func easyTierUDPRequested(proxy map[string]any) bool {
+	for field, value := range proxy {
+		if strings.EqualFold(field, "udp") {
+			return value != false
+		}
+	}
+	return false
 }
 
 func textField(proxy map[string]any, name string) string {

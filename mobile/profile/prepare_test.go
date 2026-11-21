@@ -52,7 +52,7 @@ func TestPrepareDefersResourceSideEffects(t *testing.T) {
 	remote := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
 	defer remote.Close()
 	root := t.TempDir()
-	provider := []byte(fmt.Sprintf("proxy-providers:\n  remote:\n    type: http\n    url: %s\n    path: ./remote.yaml\nrules: [\"MATCH,DIRECT\"]\n", remote.URL))
+	provider := []byte(fmt.Sprintf("proxy-providers:\n  remote:\n    type: http\n    url: %s\n    payload: [{name: unsupported, type: invalid}]\nrules: [\"MATCH,DIRECT\"]\n", remote.URL))
 	result := profile.Prepare("unowned-provider", provider, root)
 	if result.State != "deferred" || result.Code != "PROFILE_RESOURCE_DEFERRED" {
 		t.Fatalf("admitted an unowned provider: %+v", result)

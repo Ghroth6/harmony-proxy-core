@@ -33,28 +33,32 @@ type NodeRequest struct {
 	Group           string `json:"group"`
 	Member          string `json:"member"`
 	Revision        string `json:"revision"`
+	CheckScope      string `json:"checkScope"`
+	CheckID         uint64 `json:"checkId"`
 }
 
 type NodeReply struct {
-	Generation      uint64         `json:"generation"`
-	ProfileRevision uint64         `json:"profileRevision"`
-	Code            string         `json:"code"`
-	Selected        bool           `json:"selected"`
-	Changed         bool           `json:"changed"`
-	Persistence     string         `json:"persistence"`
-	Closed          int            `json:"closed"`
-	CloseFailed     int            `json:"closeFailed"`
-	StoreSelected   bool           `json:"storeSelected"`
-	Groups          []NodeGroup    `json:"groups"`
-	Providers       []NodeProvider `json:"providers"`
+	Generation      uint64            `json:"generation"`
+	ProfileRevision uint64            `json:"profileRevision"`
+	Code            string            `json:"code"`
+	Selected        bool              `json:"selected"`
+	Changed         bool              `json:"changed"`
+	Persistence     string            `json:"persistence"`
+	Closed          int               `json:"closed"`
+	CloseFailed     int               `json:"closeFailed"`
+	StoreSelected   bool              `json:"storeSelected"`
+	Groups          []NodeGroup       `json:"groups"`
+	Providers       []NodeProvider    `json:"providers"`
+	HealthChecks    []NodeHealthBatch `json:"healthChecks"`
 }
 
 type NodeGroup struct {
-	Name     string       `json:"name"`
-	Type     string       `json:"type"`
-	Now      string       `json:"now"`
-	Revision string       `json:"revision"`
-	Members  []NodeMember `json:"members"`
+	Name          string             `json:"name"`
+	Type          string             `json:"type"`
+	Now           string             `json:"now"`
+	Revision      string             `json:"revision"`
+	Members       []NodeMember       `json:"members"`
+	HealthTargets []NodeHealthTarget `json:"healthTargets"`
 }
 
 type NodeMember struct {
@@ -67,13 +71,14 @@ type NodeMember struct {
 }
 
 type NodeProvider struct {
-	Name      string `json:"name"`
-	Type      string `json:"type"`
-	Version   uint32 `json:"version"`
-	Count     int    `json:"count"`
-	UpdatedAt int64  `json:"updatedAt"`
-	CheckedAt int64  `json:"checkedAt"`
-	Result    string `json:"result"`
+	Name          string             `json:"name"`
+	Type          string             `json:"type"`
+	Version       uint32             `json:"version"`
+	Count         int                `json:"count"`
+	UpdatedAt     int64              `json:"updatedAt"`
+	CheckedAt     int64              `json:"checkedAt"`
+	Result        string             `json:"result"`
+	HealthTargets []NodeHealthTarget `json:"healthTargets"`
 }
 
 type runNodes struct {
@@ -154,7 +159,7 @@ func (e *Engine) Nodes(request NodeRequest) NodeReply {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	out := NodeReply{Generation: request.Generation, ProfileRevision: request.ProfileRevision,
-		Persistence: "not-requested", Groups: []NodeGroup{}, Providers: []NodeProvider{}}
+		Persistence: "not-requested", Groups: []NodeGroup{}, Providers: []NodeProvider{}, HealthChecks: []NodeHealthBatch{}}
 	graph := e.nodeGraph
 	activation := e.startup.Load()
 	if request.Generation == 0 || request.Generation != e.last.Generation || request.ProfileRevision != e.profileRevision ||
@@ -164,17 +169,31 @@ func (e *Engine) Nodes(request NodeRequest) NodeReply {
 		out.Code = "NODES_RUN_CHANGED"
 		return out
 	}
-	if request.Action != "query" && request.Action != "select" {
+	out.StoreSelected = e.nodeStore != nil
+	out.Persistence = graph.restoration
+	switch request.Action {
+	case "query":
+	case "select":
+		e.selectNode(graph, request, &out)
+	case "health-start":
+		if request.CheckID != 0 {
+			out.Code = "NODES_ARGUMENTS"
+			break
+		}
+		sources, code := e.nodeHealthSources(request)
+		out.Code = code
+		if code == "" {
+			out.Code = e.health.start(healthKey{request.CheckScope, request.Group}, sources)
+		}
+	case "health-cancel":
+		out.Code = e.health.cancel(healthKey{request.CheckScope, request.Group}, request.CheckID)
+	default:
 		out.Code = "NODES_ARGUMENTS"
 		return out
 	}
-	out.StoreSelected = e.nodeStore != nil
-	out.Persistence = graph.restoration
-	if request.Action == "select" {
-		e.selectNode(graph, request, &out)
-	}
 	out.Groups = visibleGroups(graph.config)
 	out.Providers = nodeProviders(graph.config)
+	out.HealthChecks = e.health.snapshot()
 	return out
 }
 
@@ -247,6 +266,7 @@ type nodeGroup interface {
 	Now() string
 	ListedProxies(bool) []C.Proxy
 	HealthCheckURL() string
+	Providers() []P.ProxyProvider
 }
 
 func visibleGroup(proxy C.Proxy) bool {
@@ -287,7 +307,8 @@ func nodeGroupType(proxy C.Proxy) string {
 }
 
 func snapshotGroup(proxy C.Proxy, group nodeGroup) NodeGroup {
-	view := NodeGroup{Name: proxy.Name(), Type: nodeGroupType(proxy), Now: group.Now(), Members: []NodeMember{}}
+	view := NodeGroup{Name: proxy.Name(), Type: nodeGroupType(proxy), Now: group.Now(), Members: []NodeMember{},
+		HealthTargets: healthTargets(group.Providers())}
 	seen := make(map[string]bool)
 	memberKeys := [][3]string{}
 	for _, member := range group.ListedProxies(false) {
@@ -299,7 +320,7 @@ func snapshotGroup(proxy C.Proxy, group nodeGroup) NodeGroup {
 		}
 		name := member.Name()
 		summary := NodeMember{Name: name, Provider: member.ProxyInfo().ProviderName, Kind: kind, Selectable: proxy.Type() == C.Selector && !seen[name]}
-		if target := group.HealthCheckURL(); target != "" {
+		if target := strings.TrimSpace(group.HealthCheckURL()); target != "" {
 			if measured, ok := member.ExtraDelayHistories()[target]; ok && len(measured.History) > 0 {
 				last := measured.History[len(measured.History)-1].Delay
 				if last > 0 && measured.Alive {
@@ -329,7 +350,7 @@ func nodeProviders(cfg *config.Config) []NodeProvider {
 			result = "inline"
 		}
 		out = append(out, NodeProvider{Name: name, Type: source.VehicleType().String(),
-			Version: source.Version(), Count: source.Count(), Result: result})
+			Version: source.Version(), Count: source.Count(), Result: result, HealthTargets: healthTargets([]P.ProxyProvider{source})})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
