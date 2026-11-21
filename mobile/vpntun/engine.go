@@ -164,6 +164,9 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 		C.SetHomeDir(home)
 		e.home = home
 	}
+	if code := profile.BindZeroTierPlanets(raw, profile.MaterialScope{RuntimeHome: e.home, ConfigurationID: options.ConfigurationID}); code != "" {
+		return e.failStart(device, code)
+	}
 	if attempt.state.Load() == startCancelled {
 		return e.failStart(device, "VPN_START_CANCELLED")
 	}

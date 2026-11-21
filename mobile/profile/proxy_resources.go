@@ -71,7 +71,7 @@ func safePayload(entry map[string]any) bool {
 		}
 		proxies = append(proxies, proxy)
 	}
-	return proxyConstructorDeferral(proxies) == ""
+	return proxyConstructorDeferral(proxies, false) == ""
 }
 
 // The upstream structure decoder matches provider schema fields ignoring case.

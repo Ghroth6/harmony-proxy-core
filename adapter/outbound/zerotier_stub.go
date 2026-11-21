@@ -30,6 +30,8 @@ type ZeroTierOption struct {
 	Orbit             []ZeroTierOrbitOption `proxy:"orbit,omitempty"`
 	RemoteTraceTarget string                `proxy:"remote-trace-target,omitempty"`
 	RemoteTraceLevel  uint64                `proxy:"remote-trace-level,omitempty"`
+
+	ReadPlanet func(string) ([]byte, error) `proxy:"-"`
 }
 
 type ZeroTierOrbitOption struct {

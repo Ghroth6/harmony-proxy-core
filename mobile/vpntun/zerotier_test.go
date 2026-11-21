@@ -21,6 +21,7 @@ import (
 
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/mobile/profile"
 	"github.com/metacubex/mihomo/mobile/protection"
 	"github.com/metacubex/mihomo/mobile/vpntun"
 	"github.com/metacubex/mihomo/transport/socks5"
@@ -79,7 +80,12 @@ func TestFixedZeroTierRoutesPublicAdHocThroughAnIndependentPlanet(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(filepath.Join(home, "fixture.planet"), binaryWorld, 0600); err != nil {
+	const id = "configuration-zerotier-fixture"
+	files := profile.ReferencedFileRoot(home, id)
+	if err = os.MkdirAll(files, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(files, "fixture.planet"), binaryWorld, 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -198,7 +204,6 @@ proxies:
     network: '%016x'
     identity-secret: %q
     planet: fixture.planet
-    state-dir: fixture-zt-state
     dialer-proxy: loopback-transport
     tcp-fallback-mode: disable
     udp: true
@@ -206,7 +211,8 @@ rules: ['MATCH,actual-zt']
 `, entry.Port, relay.control.Addr().(*net.TCPAddr).Port, uint64(networkID), client.SecretString()))
 	engine := vpntun.NewEngine(&gate)
 	defer engine.Stop(1)
-	if started := engine.StartProxy(1, raw, vpntun.ProxyOptions{Home: home, NetworkGeneration: 1}); started.State != "running" {
+	options := vpntun.ProxyOptions{Home: home, ConfigurationID: id, NetworkGeneration: 1}
+	if started := engine.StartProxy(1, raw, options); started.State != "running" {
 		t.Fatalf("ordinary ZeroTier entry: %+v", started)
 	}
 	transport := &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: entry.String()}), DisableKeepAlives: true}
@@ -249,6 +255,12 @@ rules: ['MATCH,actual-zt']
 	if relay.encrypted.Load() == 0 || relay.invalid.Load() != 0 {
 		t.Fatalf("unexpected relay state: encrypted %d, invalid %d", relay.encrypted.Load(), relay.invalid.Load())
 	}
+	missing := []byte(strings.Replace(string(raw), "fixture.planet", "missing.planet", 1))
+	if receipt := engine.Reload(1, 1, missing); receipt.Applied || receipt.State != "running" || receipt.ProfileRevision != 1 ||
+		receipt.Code != "PROFILE_ZEROTIER_PLANET_UNAVAILABLE" {
+		t.Fatalf("missing replacement disrupted the current ZeroTier run: %+v", receipt)
+	}
+	queryProxy(t, "http", entry, "http://"+tcp.Addr().String()+"/retained", "actual public ad-hoc ZeroTier")
 	entryAdapter := tunnel.Proxies()["actual-zt"]
 	if stopped := engine.Stop(1); stopped.State != "stopped" {
 		t.Fatalf("ZeroTier stop: %+v", stopped)
@@ -265,8 +277,7 @@ rules: ['MATCH,actual-zt']
 	assertPortReusable(t, entry)
 	t.Log("independent generated planet authenticated encrypted ZeroTier packets, TCP HTTP and SOCKS UDP; stop released the association and entry")
 
-	missing := []byte(strings.Replace(string(raw), "fixture.planet", "missing.planet", 1))
-	if state := engine.StartProxy(2, missing, vpntun.ProxyOptions{Home: home, NetworkGeneration: 1}); state.State != "stopped" || state.Code != "VPN_CONFIG_INVALID" {
+	if state := engine.StartProxy(2, missing, options); state.State != "stopped" || state.Code != "PROFILE_ZEROTIER_PLANET_UNAVAILABLE" {
 		t.Fatalf("missing independent trust anchor was accepted: %+v", state)
 	}
 	assertPortReusable(t, entry)

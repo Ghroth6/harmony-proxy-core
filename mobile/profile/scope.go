@@ -15,7 +15,7 @@ func ParseDeferral(raw *config.RawConfig) string {
 	if ProxyResourceDeferral(raw) != "" || RuleResourceDeferral(raw) != "" {
 		return "PROFILE_RESOURCE_DEFERRED"
 	}
-	if code := proxyConstructorDeferral(raw.Proxy); code != "" {
+	if code := proxyConstructorDeferral(raw.Proxy, raw.MobileZeroTierPlanet != nil); code != "" {
 		return code
 	}
 	for _, group := range raw.ProxyGroup {
@@ -28,7 +28,7 @@ func ParseDeferral(raw *config.RawConfig) string {
 	return ""
 }
 
-func proxyConstructorDeferral(proxies []map[string]any) string {
+func proxyConstructorDeferral(proxies []map[string]any, scopedZeroTier bool) string {
 	for _, proxy := range proxies {
 		switch proxy["type"] {
 		case "direct", "dns", "reject", "rematch":
@@ -126,6 +126,10 @@ func proxyConstructorDeferral(proxies []map[string]any) string {
 		case "tailscale":
 			if !baseOutboundFields(proxy, "hostname", "auth-key", "control-url", "state-dir", "ephemeral", "accept-routes") {
 				return "PROFILE_ADAPTER_DEFERRED"
+			}
+		case "zerotier":
+			if !scopedZeroTier {
+				return "PROFILE_ZEROTIER_PLANET_UNAVAILABLE"
 			}
 		case "easytier":
 			if easyTierUDPRequested(proxy) {
