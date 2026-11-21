@@ -35,6 +35,7 @@ type Fetcher[V any] struct {
 	watcher      *fswatch.Watcher
 	loadBufMutex sync.Mutex
 	backoff      slowdown.Backoff
+	managed      *managedResource
 }
 
 func (f *Fetcher[V]) Name() string {
@@ -50,10 +51,17 @@ func (f *Fetcher[V]) VehicleType() P.VehicleType {
 }
 
 func (f *Fetcher[V]) UpdatedAt() time.Time {
+	if f.managed != nil {
+		f.loadBufMutex.Lock()
+		defer f.loadBufMutex.Unlock()
+	}
 	return f.updatedAt
 }
 
 func (f *Fetcher[V]) Initial() (V, error) {
+	if f.managed != nil {
+		return lo.Empty[V](), f.initialManaged()
+	}
 	if stat, fErr := os.Stat(f.vehicle.Path()); fErr == nil {
 		// local file exists, use it first
 		buf, err := os.ReadFile(f.vehicle.Path())
@@ -114,6 +122,10 @@ func (f *Fetcher[V]) Initial() (V, error) {
 }
 
 func (f *Fetcher[V]) Update() (V, bool, error) {
+	if f.managed != nil {
+		result, code := f.refreshManaged(true, "", false)
+		return lo.Empty[V](), result.State == "unchanged", managedError(code)
+	}
 	buf, hash, err := f.vehicle.Read(f.ctx, f.hash)
 	if err != nil {
 		f.backoff.AddAttempt() // add a failed attempt to backoff
@@ -123,6 +135,9 @@ func (f *Fetcher[V]) Update() (V, bool, error) {
 }
 
 func (f *Fetcher[V]) SideUpdate(buf []byte) (V, bool, error) {
+	if f.managed != nil {
+		return lo.Empty[V](), false, managedError("RESOURCE_ACTION_INVALID")
+	}
 	return f.loadBuf(buf, utils.MakeHash(buf), true)
 }
 
@@ -167,7 +182,13 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
 }
 
 func (f *Fetcher[V]) Close() error {
-	f.ctxCancel()
+	if f.managed != nil {
+		f.loadBufMutex.Lock()
+		f.ctxCancel()
+		f.loadBufMutex.Unlock()
+	} else {
+		f.ctxCancel()
+	}
 	if f.watcher != nil {
 		_ = f.watcher.Close()
 	}
@@ -234,6 +255,10 @@ func (f *Fetcher[V]) updateCallback(path string) {
 }
 
 func (f *Fetcher[V]) updateWithLog() {
+	if f.managed != nil {
+		f.refreshManaged(false, "", false)
+		return
+	}
 	_, same, err := f.Update()
 	if err != nil {
 		log.Errorln("[Provider] %s pull error: %s", f.Name(), err.Error())

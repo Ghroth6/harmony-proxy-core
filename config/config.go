@@ -403,6 +403,8 @@ type RawTLS struct {
 }
 
 type RawConfig struct {
+	MobileRuleResources           bool                    `yaml:"-" json:"-"`
+	MobileProxyResources          bool                    `yaml:"-" json:"-"`
 	Port                          int                     `yaml:"port" json:"port"`
 	SocksPort                     int                     `yaml:"socks-port" json:"socks-port"`
 	RedirPort                     int                     `yaml:"redir-port" json:"redir-port"`
@@ -685,7 +687,7 @@ func ParseRawConfig(rawCfg *RawConfig) (_ *Config, err error) {
 	parsed := false
 	defer func() {
 		if !parsed {
-			if releaseErr := ReleaseProxyState(proxies, providers); releaseErr != nil {
+			if releaseErr := errors.Join(ReleaseProxyState(proxies, providers), ReleaseRuleProviders(config.RuleProviders)); releaseErr != nil {
 				err = errors.Join(err, releaseErr)
 			}
 		}
@@ -974,13 +976,17 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	}
 
 	var AllProviders []string
+	parseProvider := provider.ParseProxyProvider
+	if cfg.MobileProxyResources {
+		parseProvider = provider.ParseScopedProxyProvider
+	}
 	// parse and initial providers
 	for name, mapping := range providersConfig {
 		if name == provider.ReservedName {
 			return nil, nil, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
 		}
 
-		pd, err := provider.ParseProxyProvider(name, mapping, T.Tunnel)
+		pd, err := parseProvider(name, mapping, T.Tunnel)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse proxy provider %s error: %w", name, err)
 		}
@@ -1068,16 +1074,47 @@ func parseListeners(cfg *RawConfig) (listeners map[string]C.InboundListener, err
 func parseRuleProviders(cfg *RawConfig) (ruleProviders map[string]P.RuleProvider, err error) {
 	RP.SetTunnel(T.Tunnel)
 	ruleProviders = map[string]P.RuleProvider{}
+	parse := R.ParseRule
+	if cfg.MobileRuleResources {
+		parse = parseMobileResourceRule
+	}
 	// parse rule provider
 	for name, mapping := range cfg.RuleProvider {
-		rp, err := RP.ParseRuleProvider(name, mapping, R.ParseRule, RB.MakeBundleFile)
+		rp, err := RP.ParseRuleProvider(name, mapping, parse, RB.MakeBundleFile)
 		if err != nil {
+			_ = ReleaseRuleProviders(ruleProviders)
 			return nil, err
 		}
 
 		ruleProviders[name] = rp
 	}
 	return
+}
+
+func parseMobileResourceRule(kind, payload, target string, params []string, subRules map[string][]C.Rule) (C.Rule, error) {
+	if RuleRequiresResource(kind) {
+		return nil, fmt.Errorf("rule provider depends on a separate resource: %s", kind)
+	}
+	return R.ParseRule(kind, payload, target, params, subRules)
+}
+
+func RuleRequiresResource(kind string) bool {
+	switch kind {
+	case "GEOSITE", "GEOIP", "SRC-GEOIP", "IP-ASN", "SRC-IP-ASN", "AND", "OR", "NOT", "SUB-RULE", "RULE-SET":
+		return true
+	default:
+		return false
+	}
+}
+
+func ReleaseRuleProviders(providers map[string]P.RuleProvider) error {
+	var err error
+	for _, provider := range providers {
+		if closer, ok := provider.(io.Closer); ok {
+			err = errors.Join(err, closer.Close())
+		}
+	}
+	return err
 }
 
 func parseSubRules(cfg *RawConfig, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider) (subRules map[string][]C.Rule, err error) {

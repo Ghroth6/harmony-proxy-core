@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,6 +71,23 @@ func (bp *baseProvider) Initial() error {
 
 func (bp *baseProvider) HealthCheck() {
 	bp.healthCheck.check()
+}
+
+func (bp *baseProvider) HealthTargets() []HealthTarget {
+	return bp.healthCheck.targets()
+}
+
+// CheckHealth performs the provider's actual HTTP health plan and returns
+// per-target results. Provider retirement cancels an outstanding check.
+func (bp *baseProvider) CheckHealth(ctx context.Context) []HealthTargetResult {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if bp.healthCheck.ctx.Err() != nil {
+		return nil
+	}
+	stop := context.AfterFunc(bp.healthCheck.ctx, cancel)
+	defer stop()
+	return bp.healthCheck.run(ctx, true)
 }
 
 func (bp *baseProvider) Type() P.ProviderType {
@@ -156,6 +174,9 @@ func (pp *proxySetProvider) Initial() error {
 	_, err := pp.Fetcher.Initial()
 	if err != nil {
 		return err
+	}
+	if pp.Fetcher.Managed() {
+		return nil
 	}
 	if subscriptionInfo := cachefile.Cache().GetSubscriptionInfo(pp.Name()); subscriptionInfo != "" {
 		pp.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
@@ -341,6 +362,10 @@ func (cp *CompatibleProvider) Close() error {
 }
 
 func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string) (resource.Parser[[]C.Proxy], error) {
+	return newProxiesParser(pdName, tunnel, filter, excludeFilter, excludeType, dialerProxy, override, ageSecretKey, false)
+}
+
+func newProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string, scoped bool) (resource.Parser[[]C.Proxy], error) {
 	var excludeTypeArray []string
 	if excludeType != "" {
 		excludeTypeArray = strings.Split(excludeType, "|")
@@ -377,7 +402,7 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 
 		// decrypt config
 		var err error
-		if ageSecretKey != "" {
+		if scoped || ageSecretKey != "" {
 			buf, err = age.DecryptBytesScoped(buf, -1, ageSecretKey)
 		} else {
 			buf, err = age.DecryptBytes(buf)

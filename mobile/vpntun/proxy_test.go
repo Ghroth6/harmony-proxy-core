@@ -135,7 +135,7 @@ func TestPureProxyStopDuringUpstreamApplyReleasesTheListener(t *testing.T) {
 	}
 	defer unblock()
 	input := []byte(fmt.Sprintf("mode: rule\nport: %d\nproxy-providers:\n  pending:\n    type: http\n    url: %s\n    path: ./pending.yaml\nrules: ['MATCH,DIRECT']\n", address.Port, provider.URL))
-	options := vpntun.ProxyOptions{Home: home, NetworkGeneration: 1}
+	options := vpntun.ProxyOptions{Home: home, NetworkGeneration: 1, ConfigurationID: "pending-provider"}
 	start := make(chan vpntun.Snapshot, 1)
 	go func() { start <- engine.StartProxy(1, input, options) }()
 	select {

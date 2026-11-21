@@ -110,5 +110,5 @@ func Prepare(operationID string, input []byte, preparationRoot string) (receipt 
 
 // ReleaseParsed releases a parsed candidate that has not been applied.
 func ReleaseParsed(parsed *config.Config) error {
-	return config.ReleaseProxyState(parsed.Proxies, parsed.Providers)
+	return errors.Join(config.ReleaseProxyState(parsed.Proxies, parsed.Providers), config.ReleaseRuleProviders(parsed.RuleProviders))
 }

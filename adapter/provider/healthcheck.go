@@ -2,10 +2,14 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/singledo"
 	"github.com/metacubex/mihomo/common/utils"
@@ -26,6 +30,30 @@ type extraOption struct {
 	filters        map[string]struct{}
 }
 
+type HealthTarget struct {
+	URL            string `json:"url"`
+	TimeoutMs      int64  `json:"timeoutMs"`
+	ExpectedStatus string `json:"expectedStatus"`
+}
+
+type HealthMemberResult struct {
+	Name       string `json:"name"`
+	State      string `json:"state"`
+	DelayMs    uint16 `json:"delayMs,omitempty"`
+	HTTPStatus int    `json:"httpStatus,omitempty"`
+}
+
+type HealthTargetResult struct {
+	HealthTarget
+	Members []HealthMemberResult `json:"members"`
+}
+
+type healthTest struct {
+	target   HealthTarget
+	expected utils.IntRanges[uint16]
+	filters  []string
+}
+
 type HealthCheck struct {
 	ctx            context.Context
 	ctxCancel      context.CancelFunc
@@ -39,6 +67,7 @@ type HealthCheck struct {
 	lastTouch      atomic.TypedValue[time.Time]
 	singleDo       *singledo.Single[struct{}]
 	timeout        time.Duration
+	workGate       chan struct{}
 }
 
 func (hc *HealthCheck) process() {
@@ -62,6 +91,8 @@ func (hc *HealthCheck) process() {
 }
 
 func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
 	hc.proxies = proxies
 }
 
@@ -121,71 +152,145 @@ func (hc *HealthCheck) touch() {
 }
 
 func (hc *HealthCheck) check() {
-	if len(hc.proxies) == 0 {
-		return
-	}
-
 	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
-		id := utils.NewUUIDV4().String()
-		log.Debugln("Start New Health Checking {%s}", id)
-		b := new(errgroup.Group)
-		b.SetLimit(10)
-
-		// execute default health check
-		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
-		hc.execute(b, hc.url, id, option)
-
-		// execute extra health check
-		if len(hc.extra) != 0 {
-			for url, option := range hc.extra {
-				hc.execute(b, url, id, option)
-			}
-		}
-		_ = b.Wait()
-		log.Debugln("Finish A Health Checking {%s}", id)
+		hc.run(hc.ctx, false)
 		return struct{}{}, nil
 	})
 }
 
-func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption) {
-	url = strings.TrimSpace(url)
-	if len(url) == 0 {
-		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
-		return
-	}
-
-	var filterReg *regexp2.Regexp
-	var expectedStatus utils.IntRanges[uint16]
-	if option != nil {
-		expectedStatus = option.expectedStatus
-		if len(option.filters) != 0 {
-			filters := make([]string, 0, len(option.filters))
-			for filter := range option.filters {
-				filters = append(filters, filter)
-			}
-
-			filterReg = regexp2.MustCompile(strings.Join(filters, "|"), regexp2.None)
+func (hc *HealthCheck) targetsLocked() []healthTest {
+	tests := []healthTest{}
+	add := func(url string, expected utils.IntRanges[uint16], filterSet map[string]struct{}) {
+		if url = strings.TrimSpace(url); url == "" {
+			return
 		}
+		filters := make([]string, 0, len(filterSet))
+		for filter := range filterSet {
+			filters = append(filters, filter)
+		}
+		sort.Strings(filters)
+		tests = append(tests, healthTest{target: HealthTarget{URL: url, TimeoutMs: hc.timeout.Milliseconds(),
+			ExpectedStatus: expected.String()}, expected: expected, filters: filters})
 	}
+	add(hc.url, hc.expectedStatus, nil)
+	urls := make([]string, 0, len(hc.extra))
+	for url := range hc.extra {
+		urls = append(urls, url)
+	}
+	sort.Strings(urls)
+	for _, url := range urls {
+		option := hc.extra[url]
+		add(url, option.expectedStatus, option.filters)
+	}
+	return tests
+}
 
-	for _, proxy := range hc.proxies {
-		// skip proxies that do not require health check
-		if filterReg != nil {
-			if match, _ := filterReg.MatchString(proxy.Name()); !match {
+func (hc *HealthCheck) targets() []HealthTarget {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	tests := hc.targetsLocked()
+	targets := make([]HealthTarget, 0, len(tests))
+	for _, test := range tests {
+		targets = append(targets, test.target)
+	}
+	return targets
+}
+
+func (hc *HealthCheck) run(ctx context.Context, observed bool) []HealthTargetResult {
+	select {
+	case hc.workGate <- struct{}{}:
+		defer func() { <-hc.workGate }()
+	case <-ctx.Done():
+		return nil
+	}
+	hc.mu.Lock()
+	tests := hc.targetsLocked()
+	proxies := slices.Clone(hc.proxies)
+	hc.mu.Unlock()
+	if len(proxies) == 0 {
+		return nil
+	}
+	id := utils.NewUUIDV4().String()
+	log.Debugln("Start New Health Checking {%s}", id)
+	work := new(errgroup.Group)
+	work.SetLimit(10)
+	results := make([]HealthTargetResult, len(tests))
+	for index, test := range tests {
+		test := test
+		result := &results[index]
+		result.HealthTarget = test.target
+		result.Members = []HealthMemberResult{}
+		var filter *regexp2.Regexp
+		if len(test.filters) != 0 {
+			var err error
+			filter, err = regexp2.Compile(strings.Join(test.filters, "|"), regexp2.None)
+			if err != nil {
+				log.Warnln("Health check filter is invalid")
 				continue
 			}
 		}
-
-		p := proxy
-		b.Go(func() error {
-			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
-			defer cancel()
-			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
-			_, _ = p.URLTest(ctx, url, expectedStatus)
-			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
-			return nil
-		})
+		members := make([]C.Proxy, 0, len(proxies))
+		for _, proxy := range proxies {
+			if filter == nil {
+				members = append(members, proxy)
+			} else if match, _ := filter.MatchString(proxy.Name()); match {
+				members = append(members, proxy)
+			}
+		}
+		if observed {
+			result.Members = make([]HealthMemberResult, len(members))
+		}
+		for item, proxy := range members {
+			item, proxy := item, proxy
+			work.Go(func() error {
+				if ctx.Err() != nil {
+					if observed {
+						result.Members[item] = HealthMemberResult{Name: proxy.Name(), State: "cancelled"}
+					}
+					return nil
+				}
+				measurement, cancel := context.WithTimeout(ctx, hc.timeout)
+				defer cancel()
+				log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", proxy.Name(), test.target.URL, id)
+				if observed {
+					result.Members[item] = observeHealth(measurement, proxy, test)
+				} else {
+					_, _ = proxy.URLTest(measurement, test.target.URL, test.expected)
+				}
+				log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", proxy.Name(), test.target.URL,
+					proxy.AliveForTestUrl(test.target.URL), proxy.LastDelayForTestUrl(test.target.URL), id)
+				return nil
+			})
+		}
 	}
+	_ = work.Wait()
+	log.Debugln("Finish A Health Checking {%s}", id)
+	return results
+}
+
+func observeHealth(ctx context.Context, proxy C.Proxy, test healthTest) HealthMemberResult {
+	out := HealthMemberResult{Name: proxy.Name(), State: "failed"}
+	tester, ok := proxy.(interface {
+		URLTestWithResult(context.Context, string, utils.IntRanges[uint16]) (adapter.URLTestResult, error)
+	})
+	if !ok {
+		return out
+	}
+	result, err := tester.URLTestWithResult(ctx, test.target.URL, test.expected)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		out.State = "cancelled"
+		return out
+	}
+	out.HTTPStatus = result.HTTPStatus
+	switch {
+	case err == nil && result.Accepted:
+		out.State, out.DelayMs = "passed", result.Delay
+	case err == nil && result.HTTPStatus != 0:
+		out.State = "unexpected-status"
+	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+		out.State = "timeout"
+	}
+	return out
 }
 
 func (hc *HealthCheck) close() {
@@ -213,5 +318,6 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, 
 		lazy:           lazy,
 		expectedStatus: expectedStatus,
 		singleDo:       singledo.NewSingle[struct{}](time.Second),
+		workGate:       make(chan struct{}, 1),
 	}
 }
