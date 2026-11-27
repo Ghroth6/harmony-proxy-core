@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
@@ -15,12 +16,12 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/yaml"
 	"github.com/metacubex/mihomo/component/age"
-	"github.com/metacubex/mihomo/component/configresources"
+	"github.com/metacubex/mihomo/component/localtime"
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
-	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 
 	"github.com/dlclark/regexp2"
 	"github.com/metacubex/http"
@@ -51,7 +52,6 @@ type baseProvider struct {
 	proxies     []C.Proxy
 	healthCheck *HealthCheck
 	version     uint32
-	closed      bool
 }
 
 func (bp *baseProvider) Name() string {
@@ -65,37 +65,31 @@ func (bp *baseProvider) Version() uint32 {
 }
 
 func (bp *baseProvider) Initial() error {
-	activateProxyResources(bp.Proxies())
-	return bp.healthCheck.start()
-}
-
-func activateProxyResources(proxies []C.Proxy) {
-	for _, proxy := range proxies {
-		if owner, ok := proxy.Adapter().(interface{ ActivateResources() error }); ok {
-			if err := owner.ActivateResources(); err != nil {
-				log.Errorln("Activate proxy %s resources: %s", proxy.Name(), err)
-			}
-		}
+	if bp.healthCheck.auto() {
+		go bp.healthCheck.process()
 	}
-}
-
-func (bp *baseProvider) BindHealthCheckContext(root context.Context) error {
-	return bp.healthCheck.bindContext(root)
-}
-func (bp *baseProvider) HealthCheckEnabled() bool { return bp.healthCheck.auto() }
-
-// Group retry/selection work borrows the same health-check owner and is joined
-// before provider retirement; this is unrelated to resource acquisition.
-func (bp *baseProvider) AcquireHealthCheck() (context.Context, func(), error) {
-	ctx, finish, err := bp.healthCheck.acquireRoot()
-	if err != nil {
-		return nil, nil, err
-	}
-	return adapter.WithURLTestCommitGuard(ctx, bp.healthCheck.commit), finish, nil
+	return nil
 }
 
 func (bp *baseProvider) HealthCheck() {
 	bp.healthCheck.check()
+}
+
+func (bp *baseProvider) HealthTargets() []HealthTarget {
+	return bp.healthCheck.targets()
+}
+
+// CheckHealth performs the provider's actual HTTP health plan and returns
+// per-target results. Provider retirement cancels an outstanding check.
+func (bp *baseProvider) CheckHealth(ctx context.Context) []HealthTargetResult {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if bp.healthCheck.ctx.Err() != nil {
+		return nil
+	}
+	stop := context.AfterFunc(bp.healthCheck.ctx, cancel)
+	defer stop()
+	return bp.healthCheck.run(ctx, true)
 }
 
 func (bp *baseProvider) Type() P.ProviderType {
@@ -126,20 +120,20 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
 	bp.healthCheck.registerHealthCheckTask(url, expectedStatus, filter, interval)
 }
 
-func (bp *baseProvider) Close() error {
-	bp.Cancel()
-	return bp.Wait(context.Background())
-}
-
-func (bp *baseProvider) Cancel() {
+func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 	bp.mutex.Lock()
-	bp.closed = true
-	bp.mutex.Unlock()
-	bp.healthCheck.cancel()
+	defer bp.mutex.Unlock()
+	bp.proxies = proxies
+	bp.version += 1
+	bp.healthCheck.setProxies(proxies)
+	if bp.healthCheck.auto() {
+		go bp.healthCheck.check()
+	}
 }
 
-func (bp *baseProvider) Wait(ctx context.Context) error {
-	return bp.healthCheck.wait(ctx)
+func (bp *baseProvider) Close() error {
+	bp.healthCheck.close()
+	return nil
 }
 
 // ProxySetProvider for auto gc
@@ -151,15 +145,27 @@ type proxySetProvider struct {
 	baseProvider
 	*resource.Fetcher[[]C.Proxy]
 	subscriptionInfo *SubscriptionInfo
-	initialMu        sync.Mutex
-	initialized      bool
-	retired          map[*retiredProxy]struct{} // guarded by baseProvider.mutex
+	onMembersChanged atomic.Pointer[func()]
+}
+
+// SetMembersChanged registers the owner of this provider's live selections.
+// Publication invokes it after releasing the proxy list lock.
+func (pp *proxySetProvider) SetMembersChanged(callback func()) {
+	if callback == nil {
+		pp.onMembersChanged.Store(nil)
+		return
+	}
+	pp.onMembersChanged.Store(&callback)
+}
+
+func (pp *proxySetProvider) publishProxies(proxies []C.Proxy) {
+	pp.setProxies(proxies)
+	if callback := pp.onMembersChanged.Load(); callback != nil {
+		(*callback)()
+	}
 }
 
 func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
-	pp.mutex.RLock()
-	subscriptionInfo := pp.subscriptionInfo
-	pp.mutex.RUnlock()
 	return json.Marshal(providerForApi{
 		Name:             pp.Name(),
 		Type:             pp.Type().String(),
@@ -167,8 +173,8 @@ func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
 		Proxies:          pp.Proxies(),
 		TestUrl:          pp.healthCheck.url,
 		ExpectedStatus:   pp.healthCheck.expectedStatus.String(),
-		UpdatedAt:        pp.UpdatedAt(),
-		SubscriptionInfo: subscriptionInfo,
+		UpdatedAt:        localtime.At(pp.UpdatedAt()),
+		SubscriptionInfo: pp.subscriptionInfo,
 	})
 }
 
@@ -181,16 +187,7 @@ func (pp *proxySetProvider) Update() error {
 	return err
 }
 
-func (pp *proxySetProvider) SideUpdate(buf []byte) ([]C.Proxy, bool, error) {
-	return pp.Fetcher.SideUpdate(buf)
-}
-
 func (pp *proxySetProvider) Initial() error {
-	pp.initialMu.Lock()
-	defer pp.initialMu.Unlock()
-	if pp.initialized {
-		return pp.Fetcher.Context().Err()
-	}
 	if err := pp.baseProvider.Initial(); err != nil {
 		return err
 	}
@@ -198,36 +195,34 @@ func (pp *proxySetProvider) Initial() error {
 	if err != nil {
 		return err
 	}
-	return pp.Fetcher.Commit(func() error {
-		if subscriptionInfo := cachefile.Cache().GetSubscriptionInfo(pp.Name()); subscriptionInfo != "" {
-			pp.mutex.Lock()
-			pp.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
-			pp.mutex.Unlock()
-		}
-		pp.initialized = true
+	if pp.Fetcher.Managed() {
 		return nil
+	}
+	if subscriptionInfo := cachefile.Cache().GetSubscriptionInfo(pp.Name()); subscriptionInfo != "" {
+		pp.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
+	}
+	pp.closeAllConnections()
+	return nil
+}
+
+func (pp *proxySetProvider) closeAllConnections() {
+	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
+		for _, chain := range c.ProviderChains() {
+			if chain == pp.Name() {
+				_ = c.Close()
+				break
+			}
+		}
+		return true
 	})
 }
 
 func (pp *proxySetProvider) Close() error {
-	pp.Cancel()
-	return pp.Wait(context.Background())
+	_ = pp.baseProvider.Close()
+	return pp.Fetcher.Close()
 }
 
-func (pp *proxySetProvider) Cancel() {
-	// Close the publication fence before baseProvider starts rejecting updates;
-	// otherwise a committed fetch could silently lose ownership in setProxies.
-	pp.Fetcher.Cancel()
-	pp.baseProvider.Cancel()
-	pp.forceRetiredProxies()
-}
-
-func (pp *proxySetProvider) Wait(ctx context.Context) error {
-	return errors.Join(pp.baseProvider.Wait(ctx), pp.Fetcher.Wait(ctx), pp.waitRetiredProxies(ctx))
-}
-
-func NewProxySetProvider(name string, interval time.Duration, payload []map[string]any, parser resource.Parser[[]C.Proxy], vehicle P.Vehicle, hc *HealthCheck) (_ *ProxySetProvider, err error) {
-	defer closeFailedHealthCheck(hc, &err)
+func NewProxySetProvider(name string, interval time.Duration, payload []map[string]any, parser resource.Parser[[]C.Proxy], vehicle P.Vehicle, hc *HealthCheck) (*ProxySetProvider, error) {
 	pd := &proxySetProvider{
 		baseProvider: baseProvider{
 			name:        name,
@@ -251,16 +246,13 @@ func NewProxySetProvider(name string, interval time.Duration, payload []map[stri
 		hc.setProxies(proxies)
 	}
 
-	fetcher := resource.NewFetcher[[]C.Proxy](name, interval, vehicle, nil, parser, pd.setProxies,
-		resource.WithDiscard(func(proxies []C.Proxy) error { return closeCandidateProxies(proxies, pd.Proxies()) }))
+	fetcher := resource.NewFetcher[[]C.Proxy](name, interval, vehicle, nil, parser, pd.publishProxies)
 	pd.Fetcher = fetcher
 	if httpVehicle, ok := vehicle.(*resource.HTTPVehicle); ok {
 		httpVehicle.SetInRead(func(resp *http.Response) {
 			if subscriptionInfo := resp.Header.Get("subscription-userinfo"); subscriptionInfo != "" {
 				cachefile.Cache().SetSubscriptionInfo(name, subscriptionInfo)
-				pd.mutex.Lock()
 				pd.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
-				pd.mutex.Unlock()
 			}
 		})
 	}
@@ -286,9 +278,6 @@ type inlineProvider struct {
 }
 
 func (ip *inlineProvider) MarshalJSON() ([]byte, error) {
-	ip.mutex.RLock()
-	updatedAt := ip.updateAt
-	ip.mutex.RUnlock()
 	return json.Marshal(providerForApi{
 		Name:           ip.Name(),
 		Type:           ip.Type().String(),
@@ -296,7 +285,7 @@ func (ip *inlineProvider) MarshalJSON() ([]byte, error) {
 		Proxies:        ip.Proxies(),
 		TestUrl:        ip.healthCheck.url,
 		ExpectedStatus: ip.healthCheck.expectedStatus.String(),
-		UpdatedAt:      updatedAt,
+		UpdatedAt:      localtime.At(ip.updateAt),
 	})
 }
 
@@ -305,18 +294,12 @@ func (ip *inlineProvider) VehicleType() P.VehicleType {
 }
 
 func (ip *inlineProvider) Update() error {
-	ip.mutex.Lock()
-	defer ip.mutex.Unlock()
-	if ip.closed {
-		return context.Canceled
-	}
 	// make api update happy
 	ip.updateAt = time.Now()
 	return nil
 }
 
-func NewInlineProvider(name string, payload []map[string]any, parser resource.Parser[[]C.Proxy], hc *HealthCheck) (_ *InlineProvider, err error) {
-	defer closeFailedHealthCheck(hc, &err)
+func NewInlineProvider(name string, payload []map[string]any, parser resource.Parser[[]C.Proxy], hc *HealthCheck) (*InlineProvider, error) {
 	ps := ProxySchema{Proxies: payload}
 	buf, err := yaml.Marshal(ps)
 	if err != nil {
@@ -368,11 +351,6 @@ func (cp *compatibleProvider) MarshalJSON() ([]byte, error) {
 }
 
 func (cp *compatibleProvider) Update() error {
-	cp.mutex.RLock()
-	defer cp.mutex.RUnlock()
-	if cp.closed {
-		return context.Canceled
-	}
 	return nil
 }
 
@@ -380,8 +358,7 @@ func (cp *compatibleProvider) VehicleType() P.VehicleType {
 	return P.Compatible
 }
 
-func NewCompatibleProvider(name string, proxies []C.Proxy, hc *HealthCheck) (_ *CompatibleProvider, err error) {
-	defer closeFailedHealthCheck(hc, &err)
+func NewCompatibleProvider(name string, proxies []C.Proxy, hc *HealthCheck) (*CompatibleProvider, error) {
 	if len(proxies) == 0 {
 		return nil, errors.New("provider need one proxy at least")
 	}
@@ -404,8 +381,11 @@ func (cp *CompatibleProvider) Close() error {
 	return cp.compatibleProvider.Close()
 }
 
-func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string, options ...adapter.ProxyOption) (resource.Parser[[]C.Proxy], error) {
-	options = append(append([]adapter.ProxyOption{}, options...), adapter.WithDeferredResourceActivation())
+func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string) (resource.Parser[[]C.Proxy], error) {
+	return newProxiesParser(pdName, tunnel, filter, excludeFilter, excludeType, dialerProxy, override, ageSecretKey, false)
+}
+
+func newProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string, scoped bool) (resource.Parser[[]C.Proxy], error) {
 	var excludeTypeArray []string
 	if excludeType != "" {
 		excludeTypeArray = strings.Split(excludeType, "|")
@@ -437,11 +417,16 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 		}
 	}
 
-	return func(buf []byte) (_ []C.Proxy, err error) {
+	return func(buf []byte) ([]C.Proxy, error) {
 		schema := &ProxySchema{}
 
 		// decrypt config
-		buf, err = age.DecryptBytes(buf, ageSecretKey)
+		var err error
+		if scoped || ageSecretKey != "" {
+			buf, err = age.DecryptBytesScoped(buf, -1, ageSecretKey)
+		} else {
+			buf, err = age.DecryptBytes(buf)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("decrypt config error: %w", err)
 		}
@@ -459,11 +444,6 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 		}
 
 		proxies := []C.Proxy{}
-		defer func() {
-			if err != nil {
-				err = errors.Join(err, closeCandidateProxies(proxies, nil))
-			}
-		}()
 		proxiesSet := map[string]struct{}{}
 		for _, filterReg := range filterRegs {
 		LOOP1:
@@ -516,7 +496,7 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 					return nil, fmt.Errorf("proxy %d override error: %w", idx, err)
 				}
 
-				proxy, err := adapter.ParseProxy(mapping, append([]adapter.ProxyOption{adapter.WithTunnelForAPI(tunnel), adapter.WithProviderName(pdName)}, options...)...)
+				proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(tunnel), adapter.WithProviderName(pdName))
 				if err != nil {
 					return nil, fmt.Errorf("proxy %d error: %w", idx, err)
 				}
@@ -535,42 +515,4 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 
 		return proxies, nil
 	}, nil
-}
-
-// Only these newly constructed results belong to this failed parse/update.
-// Keep currently published adapters even when a custom parser reuses them.
-func closeCandidateProxies(proxies, keep []C.Proxy) error {
-	retained := make(map[C.ProxyAdapter]struct{}, len(keep))
-	for _, proxy := range keep {
-		if proxy != nil {
-			retained[proxy.Adapter()] = struct{}{}
-		}
-	}
-	var owned configresources.Set
-	count := 0
-	for _, proxy := range proxies {
-		if proxy == nil {
-			continue
-		}
-		if _, ok := retained[proxy.Adapter()]; ok {
-			continue
-		}
-		owned.AddProxy(proxy)
-		count++
-	}
-	if count == 0 {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return owned.Close(ctx)
-}
-
-// Constructors transfer their health checker only when returning a provider.
-// Before Initial it has no workers, but cancellation also releases its context.
-func closeFailedHealthCheck(hc *HealthCheck, err *error) {
-	if *err != nil {
-		hc.cancel()
-		*err = errors.Join(*err, hc.wait(context.Background()))
-	}
 }

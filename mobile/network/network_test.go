@@ -2,108 +2,149 @@ package network_test
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"strings"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
-	"github.com/metacubex/mihomo/component/forwarding"
-	"github.com/metacubex/mihomo/component/platformnetwork"
+	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/mobile/network"
+	D "github.com/miekg/dns"
 )
 
-func snapshot(generation uint64) []byte {
-	return []byte(fmt.Sprintf(`{"schemaVersion":1,"generation":%d,"networkId":17,"vpn":false,"online":true,"dns":["192.0.2.53"],"interfaces":[{"name":"synthetic0","index":0,"mtu":1500,"up":true,"addresses":["192.0.2.10/24"],"routes":[{"destination":"0.0.0.0/0","gateway":"192.0.2.1"}]}]}`, generation))
+func TestVpnLeaseUsesTheActuallyPublishedSnapshot(t *testing.T) {
+	const environment = "CLASHOH_NETWORK_TEST_PROCESS"
+	if os.Getenv(environment) == "" {
+		child := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=15s", "-test.v")
+		child.Env = append(os.Environ(), environment+"=1")
+		if output, err := child.CombinedOutput(); err != nil {
+			t.Fatalf("network test process: %v\n%s", err, output)
+		}
+		return
+	}
+	var unexpectedDials atomic.Int32
+	dialer.DefaultSocketHook = func(_, address string, _ syscall.RawConn) error {
+		endpoint, err := netip.ParseAddrPort(address)
+		if err != nil || !endpoint.Addr().IsLoopback() {
+			unexpectedDials.Add(1)
+			return errors.New("DNS test fixture only permits loopback")
+		}
+		return nil
+	}
+	if lease, code := network.Acquire(1); lease != nil || code != "NETWORK_GENERATION_MISMATCH" {
+		t.Fatalf("absent snapshot was accepted: %v %s", lease, code)
+	}
+	if offline := network.Submit("offline", []byte(`{"schemaVersion":1,"generation":1,"networkId":0,"vpn":false,"online":false,"dns":[],"interfaces":[]}`)); offline.Category != "published" {
+		t.Fatalf("offline receipt: %+v", offline)
+	}
+	if lease, code := network.Acquire(1); lease != nil || code != "NETWORK_OFFLINE" {
+		t.Fatalf("offline snapshot allowed startup: %v %s", lease, code)
+	}
+	dnsAddress, queries := dnsFixture(t)
+	input := func(generation int, endpoints string) []byte {
+		return []byte(fmt.Sprintf(`{"schemaVersion":1,"generation":%d,"networkId":73,"vpn":false,"online":true,"dns":%s,"interfaces":[{"name":"fixture","index":0,"mtu":1500,"up":true,"addresses":["127.0.0.1/8"],"routes":[]}]}`, generation, endpoints))
+	}
+	withDNS := fmt.Sprintf("[%q]", dnsAddress)
+	if receipt := network.Submit("dns", input(2, withDNS)); receipt.Category != "published" || receipt.Generation != 2 {
+		t.Fatalf("DNS snapshot receipt: %+v", receipt)
+	}
+	lease, code := network.Acquire(2)
+	if lease == nil || code != "" {
+		t.Fatalf("acquire online snapshot: %v %s", lease, code)
+	}
+	defer lease.Release()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	const host = "snapshot-system-dns.example"
+	answer, err := resolver.SystemResolver.LookupIPv4(ctx, host)
+	if err != nil || len(answer) != 1 || answer[0] != netip.MustParseAddr("203.0.113.19") || queries.Load() != 1 {
+		t.Fatalf("the actual resolver did not use the snapshot DNS: %v %v, %d requests", answer, err, queries.Load())
+	}
+	if receipt := network.Submit("while-running", input(3, "[]")); receipt.Category != "busy" || receipt.Generation != 3 {
+		t.Fatalf("runtime path was replaced while leased: %+v", receipt)
+	}
+	lease.Release()
+	if receipt := network.Submit("no-dns", input(3, "[]")); receipt.Category != "published" || receipt.Generation != 3 {
+		t.Fatalf("empty DNS snapshot: %+v", receipt)
+	}
+	if previous, code := network.Acquire(2); previous != nil || code != "NETWORK_GENERATION_MISMATCH" {
+		t.Fatalf("superseded snapshot accepted: %v %s", previous, code)
+	}
+	if response, err := resolver.SystemResolver.LookupIPv4(ctx, host); !errors.Is(err, dns.ErrNoSystemDNS) ||
+		len(response) != 0 || queries.Load() != 1 || unexpectedDials.Load() != 0 {
+		t.Fatalf("empty DNS used stale cache or another query: %v %v, %d queries", response, err, queries.Load())
+	}
+	if receipt := network.Submit("stale", input(2, withDNS)); receipt.Category != "stale" {
+		t.Fatalf("stale network changed state: %+v", receipt)
+	}
+	if receipt := network.Submit("vpn", []byte(`{"schemaVersion":1,"generation":4,"networkId":0,"vpn":true,"online":false,"dns":[],"interfaces":[]}`)); receipt.Category != "invalid" || receipt.Generation != 4 {
+		t.Fatalf("VPN input was accepted or lost its request identity: %+v", receipt)
+	}
+	numeric, code := network.Acquire(3)
+	if numeric == nil || code != "" {
+		t.Fatalf("online numeric route unnecessarily required DNS: %v %s", numeric, code)
+	}
+	offlineUpdate := []byte(`{"schemaVersion":1,"generation":4,"ownerGeneration":3,"networkId":0,"vpn":false,"online":false,"dns":[],"interfaces":[]}`)
+	if receipt := network.Submit("loss", offlineUpdate); receipt.Category != "published" {
+		t.Fatalf("live loss of the active network: %+v", receipt)
+	}
+	if response, err := resolver.SystemResolver.LookupIPv4(ctx, host); err == nil || len(response) != 0 || queries.Load() != 1 {
+		t.Fatalf("offline lookup reached an old resolver: %v %v, %d queries", response, err, queries.Load())
+	}
+	update := func(owner, next int) []byte {
+		return []byte(fmt.Sprintf(`{"ownerGeneration":%d,%s`, owner, input(next, withDNS)[1:]))
+	}
+	if receipt := network.Submit("retired", update(2, 5)); receipt.Category != "stale" {
+		t.Fatalf("retired owner published a new network: %+v", receipt)
+	}
+	if receipt := network.Submit("restored", update(3, 5)); receipt.Category != "published" {
+		t.Fatalf("active run could not recover its DNS: %+v", receipt)
+	}
+	if answer, err := resolver.SystemResolver.LookupIPv4(ctx, host); err != nil || len(answer) != 1 || queries.Load() != 2 {
+		t.Fatalf("restored query did not reach the resolver: %v %v, %d queries", answer, err, queries.Load())
+	}
+	numeric.Release()
+	if receipt := network.Submit("after-stop", update(3, 6)); receipt.Category != "stale" {
+		t.Fatalf("retired callback replaced the network after stop: %+v", receipt)
+	}
 }
 
-func TestNetworkSnapshotPreservesCompletePlatformListsBeyondFormerQuotas(t *testing.T) {
-	value := struct {
-		SchemaVersion int  `json:"schemaVersion"`
-		VPN           bool `json:"vpn"`
-		platformnetwork.Snapshot
-	}{SchemaVersion: 1, Snapshot: platformnetwork.Snapshot{Generation: next(), NetworkID: 17, Online: true}}
-	for index := 1; index <= 17; index++ {
-		value.DNS = append(value.DNS, fmt.Sprintf("192.0.2.%d", index))
-	}
-	for index := 0; index < 33; index++ {
-		iface := platformnetwork.Interface{Name: strings.Repeat("n", 257) + fmt.Sprint(index), MTU: 1500, Up: true}
-		for address := 1; address <= 65; address++ {
-			iface.Addresses = append(iface.Addresses, fmt.Sprintf("10.%d.0.%d/24", index, address))
-			iface.Routes = append(iface.Routes, platformnetwork.Route{Destination: fmt.Sprintf("10.%d.%d.0/24", index, address)})
-		}
-		value.Interfaces = append(value.Interfaces, iface)
-	}
-	wire, err := json.Marshal(value)
-	if err != nil || len(wire) <= 64*1024 {
-		t.Fatal("fixture must cross the old byte budget", err)
-	}
-	result := network.NewController(nil).Submit("network-complete", wire)
-	if result.Category != "published" {
-		t.Fatal(result)
-	}
-	actual, _ := platformnetwork.Current()
-	if len(actual.DNS) != 17 || len(actual.Interfaces) != 33 {
-		t.Fatal("snapshot lists were shortened")
-	}
-	for i, iface := range actual.Interfaces {
-		if iface.Name != value.Interfaces[i].Name || len(iface.Addresses) != 65 || len(iface.Routes) != 65 ||
-			iface.Addresses[64] != value.Interfaces[i].Addresses[64] || iface.Routes[64] != value.Interfaces[i].Routes[64] {
-			t.Fatal("interface observation was shortened or rewritten")
-		}
-	}
-}
-func next() uint64 { value, _ := platformnetwork.Current(); return value.Generation + 1 }
-
-func TestNetworkSubmissionValidatesThenJoinsPreviousEpochBeforePublishing(t *testing.T) {
-	controller := network.NewController(func() bool { return false })
-	gen := next()
-	first := controller.Submit("network-first", snapshot(gen))
-	if first.Category != "published" || first.Generation != gen {
-		t.Fatal("valid submitted underlying network was not published")
-	}
-	observed, enabled := platformnetwork.Current()
-	if !enabled || observed.Generation != gen || len(observed.DNS) != 1 || observed.DNS[0] != "192.0.2.53:53" {
-		t.Fatal("receipt must correspond to actual atomic copied and normalized snapshot")
-	}
-	ctx, finish, err := forwarding.AcquireManagementNetwork(context.Background())
+func dnsFixture(t *testing.T) (string, *atomic.Int32) {
+	t.Helper()
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := make(chan network.Receipt, 1)
-	go func() { result <- controller.Submit("network-next", snapshot(gen+1)) }()
+	count := &atomic.Int32{}
+	server := &D.Server{PacketConn: conn, Handler: D.HandlerFunc(func(w D.ResponseWriter, q *D.Msg) {
+		count.Add(1)
+		body := new(D.Msg).SetReply(q)
+		body.Answer = []D.RR{&D.A{
+			Hdr: D.RR_Header{Name: q.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 600},
+			A:   net.ParseIP("203.0.113.19"),
+		}}
+		_ = w.WriteMsg(body)
+	})}
+	ready := make(chan struct{})
+	server.NotifyStartedFunc = func() { close(ready) }
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.ActivateAndServe() }()
+	t.Cleanup(func() {
+		_ = server.Shutdown()
+		<-stopped
+	})
 	select {
-	case <-ctx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("old management epoch was not canceled")
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("DNS fixture did not start")
 	}
-	if current, _ := platformnetwork.Current(); current.Generation != gen {
-		t.Fatal("new snapshot published before old work completed")
-	}
-	select {
-	case <-result:
-		t.Fatal("submission returned before joining old epoch")
-	default:
-	}
-	finish()
-	if second := <-result; second.Category != "published" || second.Generation != gen+1 {
-		t.Fatal("joined transition did not publish new snapshot")
-	}
-	if stale := controller.Submit("network-stale", snapshot(gen)); stale.Category != "stale" {
-		t.Fatal("stale snapshot must not republish an old path")
-	}
-	for _, input := range []string{
-		strings.Replace(string(snapshot(gen+2)), `"vpn":false`, `"vpn":true`, 1),
-		strings.Replace(string(snapshot(gen+2)), `"networkId":17`, `"networkId":17,"networkId":18`, 1),
-		strings.Replace(string(snapshot(gen+2)), `"online":true`, `"online":true,"unknown":0`, 1),
-		strings.Replace(string(snapshot(gen+2)), `"up":true`, `"up":null`, 1),
-	} {
-		if rejected := controller.Submit("network-invalid", []byte(input)); rejected.Category != "invalid" {
-			t.Fatal("invalid/ambiguous underlying network accepted")
-		}
-	}
-	busy := network.NewController(func() bool { return true }).Submit("network-busy", snapshot(gen+2))
-	if busy.Category != "busy" {
-		t.Fatal("active or pending runtime must prevent path replacement")
-	}
+	return conn.LocalAddr().String(), count
 }

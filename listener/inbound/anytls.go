@@ -31,7 +31,7 @@ func (o AnyTLSOption) Equal(config C.InboundConfig) bool {
 type AnyTLS struct {
 	*Base
 	config *AnyTLSOption
-	l      C.MultiAddrListener
+	l      *anytls.Listener
 	vs     LC.AnyTLSServer
 }
 
@@ -79,28 +79,18 @@ func (v *AnyTLS) Address() string {
 
 // Listen implements constant.InboundListener
 func (v *AnyTLS) Listen(tunnel C.Tunnel) error {
-	if v.l != nil {
-		return errAlreadyListening
-	}
-	next, err := anytls.New(v.vs, v.ListenConfig(), tunnel, v.Additions()...)
+	var err error
+	v.l, err = anytls.New(v.vs, v.ListenConfig(), tunnel, v.Additions()...)
 	if err != nil {
 		return err
 	}
-	v.l = next
 	log.Infoln("AnyTLS[%s] proxy listening at: %s", v.Name(), v.Address())
 	return nil
 }
 
 // Close implements constant.InboundListener
 func (v *AnyTLS) Close() error {
-	if v.l == nil {
-		return nil
-	}
-	if err := closeListener(v.l); err != nil {
-		return err
-	}
-	v.l = nil
-	return nil
+	return v.l.Close()
 }
 
 var _ C.InboundListener = (*AnyTLS)(nil)

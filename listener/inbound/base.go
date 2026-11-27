@@ -1,46 +1,19 @@
 package inbound
 
 import (
+	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/listener/internal/lifecycle"
 )
-
-var errAlreadyListening = errors.New("listener is already running")
-
-func closeListener(l io.Closer) error {
-	return lifecycle.Close(l)
-}
-
-// Keep handles whose Close failed for a later cleanup attempt.
-func closeListeners[T interface {
-	io.Closer
-	Address() string
-}](listeners []T) ([]T, error) {
-	remaining := listeners[:0]
-	var errs []error
-	for _, l := range listeners {
-		if err := closeListener(l); err != nil {
-			remaining = append(remaining, l)
-			errs = append(errs, fmt.Errorf("close listener %s: %w", l.Address(), err))
-		}
-	}
-	var zero T
-	for i := len(remaining); i < len(listeners); i++ {
-		listeners[i] = zero
-	}
-	return remaining, errors.Join(errs...)
-}
 
 type Base struct {
 	config       *BaseOption
@@ -48,6 +21,8 @@ type Base struct {
 	specialRules string
 	listenAddr   netip.Addr
 	ports        utils.IntRanges[uint16]
+	bindMu       sync.Mutex
+	bound        []io.Closer
 }
 
 func NewBase(options *BaseOption) (*Base, error) {
@@ -114,7 +89,51 @@ func (b *Base) Additions() []inbound.Addition {
 }
 
 func (b *Base) ListenConfig() C.InboundListenConfig {
-	return b.config.ListenConfig()
+	return &observedListenConfig{InboundListenConfig: b.config.ListenConfig(), owner: b}
+}
+
+// TrackBindings observes successful socket acquisitions during one Listen call.
+// The raw sockets keep their original types for the upstream protocol handlers.
+func (b *Base) TrackBindings() func() []io.Closer {
+	b.bindMu.Lock()
+	b.bound = make([]io.Closer, 0)
+	b.bindMu.Unlock()
+	return func() []io.Closer {
+		b.bindMu.Lock()
+		defer b.bindMu.Unlock()
+		sockets := b.bound
+		b.bound = nil
+		return sockets
+	}
+}
+
+type observedListenConfig struct {
+	C.InboundListenConfig
+	owner *Base
+}
+
+func (c *observedListenConfig) Listen(ctx context.Context, network, address string) (net.Listener, error) {
+	socket, err := c.InboundListenConfig.Listen(ctx, network, address)
+	if err == nil {
+		c.record(socket)
+	}
+	return socket, err
+}
+
+func (c *observedListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	socket, err := c.InboundListenConfig.ListenPacket(ctx, network, address)
+	if err == nil {
+		c.record(socket)
+	}
+	return socket, err
+}
+
+func (c *observedListenConfig) record(socket io.Closer) {
+	c.owner.bindMu.Lock()
+	defer c.owner.bindMu.Unlock()
+	if c.owner.bound != nil {
+		c.owner.bound = append(c.owner.bound, socket)
+	}
 }
 
 var _ C.InboundListener = (*Base)(nil)

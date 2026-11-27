@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/metacubex/mihomo/common/lifecycle"
 	"net"
 
 	"github.com/metacubex/mihomo/component/ca"
@@ -37,7 +36,6 @@ type ShadowTLSOption struct {
 	Password          string
 	Host              string
 	Fingerprint       string
-	ResourceOwner     *lifecycle.Group
 	Certificate       string
 	PrivateKey        string
 	ClientFingerprint string
@@ -157,7 +155,6 @@ func NewShadowTLS(ctx context.Context, conn net.Conn, option *ShadowTLSOption) (
 		},
 		Fingerprint:    option.Fingerprint,
 		NameCertVerify: option.NameCertVerify,
-		ResourceOwner:  option.ResourceOwner,
 		Certificate:    option.Certificate,
 		PrivateKey:     option.PrivateKey,
 	})

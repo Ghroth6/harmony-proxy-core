@@ -42,7 +42,7 @@ func (o VmessOption) Equal(config C.InboundConfig) bool {
 type Vmess struct {
 	*Base
 	config *VmessOption
-	l      C.MultiAddrListener
+	l      *sing_vmess.Listener
 	vs     LC.VmessServer
 }
 
@@ -103,28 +103,18 @@ func (v *Vmess) Address() string {
 
 // Listen implements constant.InboundListener
 func (v *Vmess) Listen(tunnel C.Tunnel) error {
-	if v.l != nil {
-		return errAlreadyListening
-	}
-	next, err := sing_vmess.New(v.vs, v.ListenConfig(), tunnel, v.Additions()...)
+	var err error
+	v.l, err = sing_vmess.New(v.vs, v.ListenConfig(), tunnel, v.Additions()...)
 	if err != nil {
 		return err
 	}
-	v.l = next
 	log.Infoln("Vmess[%s] proxy listening at: %s", v.Name(), v.Address())
 	return nil
 }
 
 // Close implements constant.InboundListener
 func (v *Vmess) Close() error {
-	if v.l == nil {
-		return nil
-	}
-	if err := closeListener(v.l); err != nil {
-		return err
-	}
-	v.l = nil
-	return nil
+	return v.l.Close()
 }
 
 var _ C.InboundListener = (*Vmess)(nil)

@@ -10,7 +10,6 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
-	"github.com/metacubex/mihomo/common/lifecycle"
 	"math/big"
 	"os"
 	"runtime"
@@ -26,16 +25,6 @@ import (
 // NewTLSKeyPairLoader creates a loader function for TLS key pairs from the provided certificate and private key data or file paths.
 // If both certificate and privateKey are empty, generates a random TLS RSA key pair.
 func NewTLSKeyPairLoader(certificate, privateKey string) (func() (*tls.Certificate, error), error) {
-	return newTLSKeyPairLoader(certificate, privateKey, nil)
-}
-
-// NewTLSKeyPairLoaderWithOwner keeps file watching in the caller's resource
-// lifetime. The caller activates and closes the owner; inline keys need no watcher.
-func NewTLSKeyPairLoaderWithOwner(certificate, privateKey string, owner *lifecycle.Group) (func() (*tls.Certificate, error), error) {
-	return newTLSKeyPairLoader(certificate, privateKey, owner)
-}
-
-func newTLSKeyPairLoader(certificate, privateKey string, owner *lifecycle.Group) (func() (*tls.Certificate, error), error) {
 	if certificate == "" && privateKey == "" {
 		var err error
 		certificate, privateKey, _, err = NewRandomTLSKeyPair(KeyPairTypeRSA)
@@ -63,42 +52,26 @@ func newTLSKeyPairLoader(certificate, privateKey string, owner *lifecycle.Group)
 	if loadErr != nil {
 		return nil, fmt.Errorf("parse certificate failed, maybe format error:%s, or path error: %s", painTextErr.Error(), loadErr.Error())
 	}
+	gcFlag := new(os.File) // tiny (on the order of 16 bytes or less) and pointer-free objects may never run the finalizer, so we choose new an os.File
 	updateMutex := sync.RWMutex{}
-	reload := func() {
+	if watcher, err := fswatch.NewWatcher(fswatch.Options{Path: []string{certificate, privateKey}, Callback: func(path string) {
 		updateMutex.Lock()
 		defer updateMutex.Unlock()
 		if newCert, err := tls.LoadX509KeyPair(certificate, privateKey); err == nil {
 			cert = newCert
 		}
-	}
-	get := func() (*tls.Certificate, error) {
-		updateMutex.RLock()
-		defer updateMutex.RUnlock()
-		current := cert
-		return &current, nil
-	}
-	if owner != nil {
-		// A TLS config may be rebuilt on every connection. Share only within
-		// its node's owner, so repeated handshakes do not accumulate watchers.
-		type keyPairFiles struct{ certificate, privateKey string }
-		resource, err := owner.GetOrAdd(keyPairFiles{certificate, privateKey}, func() lifecycle.Resource {
-			return &ownedKeyPairWatcher{paths: []string{certificate, privateKey}, reload: reload, get: get}
-		})
-		if err != nil {
-			return nil, err
-		}
-		return resource.(*ownedKeyPairWatcher).get, nil
-	}
-	// The non-owned daemon/server path retains upstream finalizer semantics.
-	gcFlag := new(os.File) // A small pointer-free allocation may never run a finalizer.
-	if watcher, err := fswatch.NewWatcher(fswatch.Options{Path: []string{certificate, privateKey}, Callback: func(string) { reload() }}); err == nil {
+	}}); err == nil {
 		if err = watcher.Start(); err == nil {
-			runtime.SetFinalizer(gcFlag, func(f *os.File) { _ = watcher.Close() })
+			runtime.SetFinalizer(gcFlag, func(f *os.File) {
+				_ = watcher.Close()
+			})
 		}
 	}
 	return func() (*tls.Certificate, error) {
 		defer runtime.KeepAlive(gcFlag)
-		return get()
+		updateMutex.RLock()
+		defer updateMutex.RUnlock()
+		return &cert, nil
 	}, nil
 }
 

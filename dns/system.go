@@ -37,42 +37,41 @@ type systemClient struct {
 var ErrNoSystemDNS = errors.New("platform network has no system DNS")
 
 func (c *systemClient) getDnsClients() ([]dnsClient, error) {
-	c.mu.Lock()
-	if snapshot, enabled := platformnetwork.Current(); enabled {
-		defer c.mu.Unlock()
-		if c.platformGeneration != snapshot.Generation {
-			nameservers := make([]NameServer, 0, len(snapshot.DNS))
-			for _, endpoint := range snapshot.DNS {
-				nameservers = append(nameservers, NameServer{Addr: endpoint, Net: "udp"})
-			}
-			c.platformClients = transform(nameservers, nil)
-			c.platformGeneration = snapshot.Generation
-		}
-		clients := make([]dnsClient, 0, len(c.platformClients))
-		for i, client := range c.platformClients {
-			endpoint := snapshot.DNS[i]
-			host := netip.MustParseAddrPort(endpoint).Addr().String()
-			if !resolver.IsSystemDnsBlacklisted(host, endpoint) {
-				clients = append(clients, client)
-			}
-		}
-		if len(clients) == 0 {
-			return nil, ErrNoSystemDNS
-		}
-		return clients, nil
+	generation, online, endpoints, managed := platformnetwork.DNS()
+	if !managed {
+		return c.getNativeDnsClients()
 	}
-	c.mu.Unlock()
-	return c.getNativeDnsClients()
-}
-
-func platformDNSActive() bool {
-	_, enabled := platformnetwork.Generation()
-	return enabled
+	if !online || len(endpoints) == 0 {
+		return nil, ErrNoSystemDNS
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.platformGeneration != generation {
+		nameservers := make([]NameServer, 0, len(endpoints))
+		for _, endpoint := range endpoints {
+			nameservers = append(nameservers, NameServer{Addr: endpoint, Net: "udp"})
+		}
+		c.platformClients = transform(nameservers, nil)
+		c.platformGeneration = generation
+	}
+	clients := make([]dnsClient, 0, len(c.platformClients))
+	for i, client := range c.platformClients {
+		endpoint := endpoints[i]
+		host := netip.MustParseAddrPort(endpoint).Addr().String()
+		if !resolver.IsSystemDnsBlacklisted(host, endpoint) {
+			clients = append(clients, client)
+		}
+	}
+	if len(clients) == 0 {
+		return nil, ErrNoSystemDNS
+	}
+	return clients, nil
 }
 
 func (c *systemClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
 	dnsClients, err := c.getDnsClients()
-	if len(dnsClients) == 0 && len(c.defaultNS) > 0 && !platformDNSActive() {
+	_, managed := platformnetwork.Generation()
+	if len(dnsClients) == 0 && len(c.defaultNS) > 0 && !managed {
 		dnsClients = c.defaultNS
 		err = nil
 	}
@@ -87,7 +86,8 @@ func (c *systemClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Ms
 func (c *systemClient) Address() string {
 	dnsClients, _ := c.getDnsClients()
 	isDefault := ""
-	if len(dnsClients) == 0 && len(c.defaultNS) > 0 && !platformDNSActive() {
+	_, managed := platformnetwork.Generation()
+	if len(dnsClients) == 0 && len(c.defaultNS) > 0 && !managed {
 		dnsClients = c.defaultNS
 		isDefault = "[defaultNS]"
 	}

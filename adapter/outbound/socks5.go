@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/ca"
@@ -144,15 +145,15 @@ func (ss *Socks5) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 		return
 	}
 
+	association := &socksPacketConn{PacketConn: pc, rAddr: bindUDPAddr, tcpConn: c}
 	go func() {
 		io.Copy(io.Discard, c)
-		c.Close()
 		// A UDP association terminates when the TCP connection that the UDP
 		// ASSOCIATE request arrived on terminates. RFC1928
-		pc.Close()
+		_ = association.Close()
 	}()
 
-	return NewPacketConn(&socksPacketConn{PacketConn: pc, rAddr: bindUDPAddr, tcpConn: c}, ss), nil
+	return NewPacketConn(association, ss), nil
 }
 
 // ProxyInfo implements C.ProxyAdapter
@@ -181,7 +182,6 @@ func NewSocks5(option Socks5Option) (*Socks5, error) {
 			},
 			Fingerprint:    option.Fingerprint,
 			NameCertVerify: option.NameCertVerify,
-			ResourceOwner:  option.ResourceOwner,
 			Certificate:    option.Certificate,
 			PrivateKey:     option.PrivateKey,
 		})
@@ -216,8 +216,10 @@ func NewSocks5(option Socks5Option) (*Socks5, error) {
 
 type socksPacketConn struct {
 	net.PacketConn
-	rAddr   net.Addr
-	tcpConn net.Conn
+	rAddr     net.Addr
+	tcpConn   net.Conn
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (uc *socksPacketConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
@@ -253,6 +255,8 @@ func (uc *socksPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (uc *socksPacketConn) Close() error {
-	uc.tcpConn.Close()
-	return uc.PacketConn.Close()
+	uc.closeOnce.Do(func() {
+		uc.closeErr = errors.Join(uc.tcpConn.Close(), uc.PacketConn.Close())
+	})
+	return uc.closeErr
 }

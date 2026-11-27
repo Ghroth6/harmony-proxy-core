@@ -6,18 +6,15 @@ import (
 	"net"
 	"net/netip"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
-	"github.com/metacubex/mihomo/component/forwarding"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/inner"
-	"github.com/metacubex/mihomo/listener/internal/lifecycle"
 	"github.com/metacubex/mihomo/listener/sing"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
@@ -32,18 +29,13 @@ import (
 const ServerMaxIncomingStreams = (1 << 32) - 1
 
 type Listener struct {
-	closeMu      sync.Mutex
+	closed       bool
 	config       LC.ShadowQuicServer
 	udpListeners []net.PacketConn
 	servers      []*shadowquic.Server
 }
 
 func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
-	ctx, finish, err := forwarding.AcquireConstruction(lifecycle.Context(tunnel))
-	if err != nil {
-		return nil, err
-	}
-	defer finish()
 	if strings.TrimSpace(config.JLSUpstream.Addr) == "" {
 		return nil, errors.New("shadowquic: jls-upstream.addr is required")
 	}
@@ -147,7 +139,7 @@ func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, 
 		quicConfig.MaxConnectionReceiveWindow = tuic.DefaultConnectionReceiveWindow
 	}
 	handleTcpFn := func(conn net.Conn, addr socks5.Addr, _additions ...inbound.Addition) error {
-		h.HandleSocket(addr, conn, _additions...)
+		go h.HandleSocket(addr, conn, _additions...)
 		return nil
 	}
 	handleUdpFn := func(addr socks5.Addr, packet C.UDPPacket, _additions ...inbound.Addition) error {
@@ -160,7 +152,6 @@ func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, 
 	}
 
 	option := &shadowquic.ServerOption{
-		Context:               ctx,
 		HandleTcpFn:           handleTcpFn,
 		HandleUdpFn:           handleUdpFn,
 		TLSConfig:             tlsConfig,
@@ -174,7 +165,11 @@ func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, 
 	}
 
 	sl := &Listener{config: config}
-	defer lifecycle.Rollback(sl, &err)
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr = strings.TrimSpace(addr)
 		if addr == "" {
@@ -197,11 +192,10 @@ func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, 
 
 		go func() {
 			err := server.Serve()
-			if err != nil && !errors.Is(err, net.ErrClosed) {
+			if err != nil && !sl.closed {
 				log.Warnln("ShadowQuic server closed: %s", err)
 			}
 		}()
-		forwarding.Cleanup(ctx, server.Close)
 	}
 	return sl, nil
 }
@@ -221,15 +215,19 @@ func defaultJLSServerName(upstreamAddr string) string {
 }
 
 func (l *Listener) Close() error {
-	l.closeMu.Lock()
-	defer l.closeMu.Unlock()
-	var errs []error
-	var err error
-	l.servers, err = lifecycle.CloseAll(l.servers)
-	errs = append(errs, err)
-	l.udpListeners, err = lifecycle.CloseAll(l.udpListeners)
-	errs = append(errs, err)
-	return errors.Join(errs...)
+	l.closed = true
+	var retErr error
+	for _, server := range l.servers {
+		if err := server.Close(); err != nil {
+			retErr = err
+		}
+	}
+	for _, lis := range l.udpListeners {
+		if err := lis.Close(); err != nil {
+			retErr = err
+		}
+	}
+	return retErr
 }
 
 func (l *Listener) Config() LC.ShadowQuicServer {

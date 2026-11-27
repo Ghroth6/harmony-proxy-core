@@ -24,8 +24,6 @@ vendor
 # test suite
 test/config/cache*
 /output
+/local/
 .vscode/
 .fleet/
-
-# Repository-owned machine data, evidence and generated files.
-/local/

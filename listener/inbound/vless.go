@@ -92,7 +92,7 @@ func (o VlessOption) Equal(config C.InboundConfig) bool {
 type Vless struct {
 	*Base
 	config *VlessOption
-	l      C.MultiAddrListener
+	l      *sing_vless.Listener
 	vs     LC.VlessServer
 }
 
@@ -153,28 +153,18 @@ func (v *Vless) Address() string {
 
 // Listen implements constant.InboundListener
 func (v *Vless) Listen(tunnel C.Tunnel) error {
-	if v.l != nil {
-		return errAlreadyListening
-	}
-	next, err := sing_vless.New(v.vs, v.ListenConfig(), tunnel, v.Additions()...)
+	var err error
+	v.l, err = sing_vless.New(v.vs, v.ListenConfig(), tunnel, v.Additions()...)
 	if err != nil {
 		return err
 	}
-	v.l = next
 	log.Infoln("Vless[%s] proxy listening at: %s", v.Name(), v.Address())
 	return nil
 }
 
 // Close implements constant.InboundListener
 func (v *Vless) Close() error {
-	if v.l == nil {
-		return nil
-	}
-	if err := closeListener(v.l); err != nil {
-		return err
-	}
-	v.l = nil
-	return nil
+	return v.l.Close()
 }
 
 var _ C.InboundListener = (*Vless)(nil)

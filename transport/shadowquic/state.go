@@ -6,7 +6,6 @@ import (
 	"net"
 	"sync"
 
-	"github.com/metacubex/mihomo/transport/internal/session"
 	"github.com/metacubex/mihomo/transport/socks5"
 
 	"github.com/metacubex/jls-quic-go"
@@ -31,7 +30,6 @@ type connState struct {
 	quicConn *quic.Conn
 	ctx      context.Context
 	cancel   context.CancelFunc
-	session  *session.Session
 
 	mu         sync.Mutex
 	nextID     uint16
@@ -51,7 +49,7 @@ type recvTarget struct {
 	net   net.Addr
 }
 
-func newConnState(quicConn *quic.Conn, sessions ...*session.Session) *connState {
+func newConnState(quicConn *quic.Conn) *connState {
 	ctx, cancel := context.WithCancel(quicConn.Context())
 	state := &connState{
 		quicConn:   quicConn,
@@ -60,20 +58,13 @@ func newConnState(quicConn *quic.Conn, sessions ...*session.Session) *connState 
 		activeSend: make(map[uint16]struct{}),
 		recv:       make(map[uint16]*recvSlot),
 	}
-	if len(sessions) > 0 {
-		state.session = sessions[0]
-	}
-	state.goTask(state.handleDatagrams)
-	state.goTask(state.handleUniStreams)
+	go state.handleDatagrams()
+	go state.handleUniStreams()
+	go func() {
+		<-quicConn.Context().Done()
+		cancel()
+	}()
 	return state
-}
-
-func (s *connState) goTask(f func()) {
-	if s.session != nil {
-		s.session.Go(f)
-	} else {
-		go f()
-	}
 }
 
 func (s *connState) closed() bool {
@@ -112,7 +103,7 @@ func (s *connState) handleUniStreams() {
 			s.cancel()
 			return
 		}
-		s.goTask(func() { s.handleUniStream(stream) })
+		go s.handleUniStream(stream)
 	}
 }
 

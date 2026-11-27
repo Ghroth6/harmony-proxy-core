@@ -11,10 +11,8 @@ import (
 	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
-	"github.com/metacubex/mihomo/component/forwarding"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
-	"github.com/metacubex/mihomo/listener/internal/lifecycle"
 	"github.com/metacubex/mihomo/listener/sing"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
@@ -30,7 +28,6 @@ import (
 const ServerMaxIncomingStreams = (1 << 32) - 1
 
 type Listener struct {
-	cert         *lifecycle.Certificate
 	closed       bool
 	config       LC.TuicServer
 	udpListeners []net.PacketConn
@@ -38,11 +35,6 @@ type Listener struct {
 }
 
 func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
-	ctx, finish, err := forwarding.AcquireConstruction(lifecycle.Context(tunnel))
-	if err != nil {
-		return nil, err
-	}
-	defer finish()
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-TUIC"),
@@ -59,14 +51,11 @@ func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additi
 		return nil, err
 	}
 
-	certificate := &lifecycle.Certificate{}
-	defer lifecycle.Rollback(certificate, &err)
-
 	tlsConfig := &tls.Config{
 		Time:       ntp.Now,
 		MinVersion: tls.VersionTLS13,
 	}
-	certLoader, err := certificate.Load(config.Certificate, config.PrivateKey)
+	certLoader, err := ca.NewTLSKeyPairLoader(config.Certificate, config.PrivateKey)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +135,7 @@ func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additi
 		//}
 		//conn, metadata := inbound.NewSocket(addr, conn, C.TUIC, newAdditions...)
 		//go tunnel.HandleTCPConn(conn, metadata)
-		h.HandleSocket(addr, conn, _additions...) // transport owns and joins this stream handler
+		go h.HandleSocket(addr, conn, _additions...) // h.HandleSocket will block, so open a new goroutine
 		return nil
 	}
 	handleUdpFn := func(addr socks5.Addr, packet C.UDPPacket, _additions ...inbound.Addition) error {
@@ -160,8 +149,6 @@ func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additi
 	}
 
 	option := &tuic.ServerOption{
-		Context:               ctx,
-		AsyncTCP:              true,
 		HandleTcpFn:           handleTcpFn,
 		HandleUdpFn:           handleUdpFn,
 		TlsConfig:             tlsConfig,
@@ -187,8 +174,12 @@ func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additi
 		option.Users = users
 	}
 
-	sl := &Listener{config: config, cert: certificate}
-	defer lifecycle.Rollback(sl, &err)
+	sl := &Listener{false, config, nil, nil}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
 
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr := addr
@@ -220,7 +211,6 @@ func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additi
 				}
 			}
 		}()
-		forwarding.Cleanup(ctx, server.Close)
 	}
 
 	return sl, nil
@@ -228,13 +218,20 @@ func New(config LC.TuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, additi
 
 func (l *Listener) Close() error {
 	l.closed = true
-	errs := []error{l.cert.Close()}
-	var err error
-	l.servers, err = lifecycle.CloseAll(l.servers)
-	errs = append(errs, err)
-	l.udpListeners, err = lifecycle.CloseAll(l.udpListeners)
-	errs = append(errs, err)
-	return errors.Join(errs...)
+	var retErr error
+	for _, lis := range l.servers {
+		err := lis.Close()
+		if err != nil {
+			retErr = err
+		}
+	}
+	for _, lis := range l.udpListeners {
+		err := lis.Close()
+		if err != nil {
+			retErr = err
+		}
+	}
+	return retErr
 }
 
 func (l *Listener) Config() LC.TuicServer {

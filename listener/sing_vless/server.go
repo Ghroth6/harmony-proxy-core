@@ -10,10 +10,8 @@ import (
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
-	"github.com/metacubex/mihomo/component/forwarding"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
-	"github.com/metacubex/mihomo/listener/internal/lifecycle"
 	"github.com/metacubex/mihomo/listener/jls"
 	"github.com/metacubex/mihomo/listener/reality"
 	"github.com/metacubex/mihomo/listener/restls"
@@ -33,7 +31,6 @@ import (
 )
 
 type Listener struct {
-	cert       *lifecycle.Certificate
 	closed     bool
 	config     LC.VlessServer
 	listeners  []net.Listener
@@ -42,8 +39,6 @@ type Listener struct {
 }
 
 func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
-	lc = forwarding.WrapListenConfig(lc)
-	var sl *Listener
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-VLESS"),
@@ -72,8 +67,12 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			return it.Flow
 		}))
 
-	sl = &Listener{config: config, service: service}
-	defer lifecycle.Rollback(sl, &err)
+	sl := &Listener{config: config, service: service}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
 
 	sl.decryption, err = encryption.NewServer(config.Decryption)
 	if err != nil {
@@ -84,10 +83,6 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		IdleTimeout: 30 * time.Second,
 		Protocols:   new(http.Protocols),
 	}
-	certificate := &lifecycle.Certificate{}
-	sl.cert = certificate
-	defer lifecycle.Rollback(certificate, &err)
-
 	tlsConfig := &tls.Config{Time: ntp.Now}
 	var shadowTLSBuilder *shadowtls.Builder
 	var restlsBuilder *restls.Builder
@@ -95,7 +90,7 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 	var realityBuilder *reality.Builder
 
 	if config.Certificate != "" && config.PrivateKey != "" {
-		certLoader, err := certificate.Load(config.Certificate, config.PrivateKey)
+		certLoader, err := ca.NewTLSKeyPairLoader(config.Certificate, config.PrivateKey)
 		if err != nil {
 			return nil, err
 		}
@@ -275,7 +270,7 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		} else if tlsConfig.GetCertificate != nil {
 			l = tls.NewListener(l, tlsConfig)
 		} else if sl.decryption == nil && !config.AllowInsecure {
-			return nil, errors.Join(errors.New("disallow using Vless without any certificates/shadow-tls/res-tls/jls/reality/decryption/allow-insecure config"), lifecycle.Close(l))
+			return nil, errors.New("disallow using Vless without any certificates/shadow-tls/res-tls/jls/reality/decryption/allow-insecure config")
 		}
 		sl.listeners = append(sl.listeners, l)
 
@@ -303,14 +298,17 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 
 func (l *Listener) Close() error {
 	l.closed = true
-	errs := []error{l.cert.Close()}
-	var err error
-	l.listeners, err = lifecycle.CloseAll(l.listeners)
-	errs = append(errs, err)
-	if l.decryption != nil {
-		errs = append(errs, lifecycle.Close(l.decryption))
+	var retErr error
+	for _, lis := range l.listeners {
+		err := lis.Close()
+		if err != nil {
+			retErr = err
+		}
 	}
-	return errors.Join(errs...)
+	if l.decryption != nil {
+		_ = l.decryption.Close()
+	}
+	return retErr
 }
 
 func (l *Listener) Config() string {

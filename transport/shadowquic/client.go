@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/metacubex/mihomo/component/forwarding"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/metacubex/jls-quic-go"
@@ -30,20 +29,18 @@ type Client struct {
 
 	mu     sync.Mutex
 	conn   *connState
-	ctx    context.Context
-	cancel context.CancelFunc
+	closed bool
 }
 
 func NewClient(option *ClientOption) *Client {
-	ctx, cancel := context.WithCancel(context.Background())
-	return &Client{option: option, ctx: ctx, cancel: cancel}
+	return &Client{option: option}
 }
 
 func (c *Client) getConn(ctx context.Context) (*connState, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.ctx.Err() != nil {
+	if c.closed {
 		return nil, net.ErrClosed
 	}
 	if c.conn != nil && !c.conn.closed() {
@@ -52,19 +49,9 @@ func (c *Client) getConn(ctx context.Context) (*connState, error) {
 	if c.option == nil || c.option.Dial == nil {
 		return nil, errors.New("shadowquic: dial function is nil")
 	}
-	ctx, release := forwarding.SharedDialContext(ctx)
-	defer release()
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.ctx, cancel)
-	defer stop()
 	quicConn, err := c.option.Dial(ctx)
 	if err != nil {
-		cancel()
 		return nil, err
-	}
-	if c.ctx.Err() != nil {
-		cancel()
-		return nil, errors.Join(net.ErrClosed, quicConn.CloseWithError(0, "client closed"))
 	}
 	SetCongestionController(quicConn, c.option.CongestionController, c.option.CWND, c.option.BBRProfile)
 	c.conn = newConnState(quicConn)
@@ -151,11 +138,10 @@ func (c *Client) ListenPacket(ctx context.Context, metadata *C.Metadata) (net.Pa
 }
 
 func (c *Client) Close() error {
-	// Cancel an in-flight dial before waiting for its publication lock.
-	c.cancel()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.closed = true
 	if c.conn != nil {
 		return c.conn.closeWithError(0, "client closed")
 	}

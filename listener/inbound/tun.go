@@ -14,6 +14,7 @@ type TunOption struct {
 	BaseOption
 	Device              string     `inbound:"device,omitempty"`
 	Stack               C.TUNStack `inbound:"stack,omitempty"`
+	DNSMode             string     `inbound:"dns-mode,omitempty"`
 	DNSHijack           []string   `inbound:"dns-hijack,omitempty"`
 	AutoRoute           bool       `inbound:"auto-route,omitempty"`
 	AutoDetectInterface bool       `inbound:"auto-detect-interface,omitempty"`
@@ -97,6 +98,7 @@ func NewTun(options *TunOption) (*Tun, error) {
 			Enable:                                true,
 			Device:                                options.Device,
 			Stack:                                 options.Stack,
+			DNSMode:                               options.DNSMode,
 			DNSHijack:                             options.DNSHijack,
 			AutoRoute:                             options.AutoRoute,
 			AutoDetectInterface:                   options.AutoDetectInterface,
@@ -164,28 +166,18 @@ func (t *Tun) Address() string {
 
 // Listen implements constant.InboundListener
 func (t *Tun) Listen(tunnel C.Tunnel) error {
-	if t.l != nil {
-		return errAlreadyListening
-	}
-	next, err := sing_tun.New(t.tun, tunnel, t.Additions()...)
+	var err error
+	t.l, err = sing_tun.New(t.tun, tunnel, t.Additions()...)
 	if err != nil {
 		return err
 	}
-	t.l = next
 	log.Infoln("Tun[%s] proxy listening at: %s", t.Name(), t.Address())
 	return nil
 }
 
 // Close implements constant.InboundListener
 func (t *Tun) Close() error {
-	if t.l == nil {
-		return nil
-	}
-	if err := closeListener(t.l); err != nil {
-		return err
-	}
-	t.l = nil
-	return nil
+	return t.l.Close()
 }
 
 var _ C.InboundListener = (*Tun)(nil)

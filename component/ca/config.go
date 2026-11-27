@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"github.com/metacubex/mihomo/common/lifecycle"
 	"os"
 	"strconv"
 	"sync"
@@ -82,7 +81,6 @@ type Option struct {
 	Fingerprint    string
 	NameCertVerify string
 	ZeroTrust      bool
-	ResourceOwner  *lifecycle.Group
 	Certificate    string
 	PrivateKey     string
 }
@@ -125,7 +123,7 @@ func GetTLSConfig(opt Option) (tlsConfig *tls.Config, err error) {
 	}
 
 	if len(opt.Certificate) > 0 || len(opt.PrivateKey) > 0 {
-		certLoader, err := newTLSKeyPairLoader(opt.Certificate, opt.PrivateKey, opt.ResourceOwner)
+		certLoader, err := NewTLSKeyPairLoader(opt.Certificate, opt.PrivateKey)
 		if err != nil {
 			return nil, err
 		}

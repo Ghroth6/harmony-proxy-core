@@ -9,7 +9,7 @@ import (
 	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
-	"github.com/metacubex/mihomo/component/forwarding"
+	"github.com/metacubex/mihomo/component/localtime"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/gofrs/uuid/v5"
@@ -40,7 +40,6 @@ type tcpTracker struct {
 	manager *Manager
 
 	pushToManager bool `json:"-"`
-	closeOwned    func() error
 }
 
 func (tt *tcpTracker) ID() string {
@@ -110,9 +109,6 @@ func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
 }
 
 func (tt *tcpTracker) Close() error {
-	if tt.closeOwned != nil {
-		return tt.closeOwned()
-	}
 	tt.manager.Leave(tt)
 	return tt.Conn.Close()
 }
@@ -129,7 +125,7 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 		manager: manager,
 		TrackerInfo: &TrackerInfo{
 			UUID:          utils.NewUUIDV4(),
-			Start:         time.Now(),
+			Start:         localtime.At(time.Now()),
 			Metadata:      metadata,
 			Chain:         conn.Chains(),
 			ProviderChain: conn.ProviderChains(),
@@ -141,8 +137,12 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 	}
 
 	if pushToManager {
-		manager.PushUploaded(uploadTotal)
-		manager.PushDownloaded(downloadTotal)
+		if uploadTotal > 0 {
+			manager.PushUploaded(uploadTotal)
+		}
+		if downloadTotal > 0 {
+			manager.PushDownloaded(downloadTotal)
+		}
 	}
 
 	if rule != nil {
@@ -150,7 +150,6 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 		t.TrackerInfo.RulePayload = rule.Payload()
 	}
 
-	t.closeOwned = forwarding.Cleanup(metadata.RequestContext, func() error { manager.Leave(t); return t.Conn.Close() })
 	manager.Join(t)
 	return t
 }
@@ -161,7 +160,6 @@ type udpTracker struct {
 	manager *Manager
 
 	pushToManager bool `json:"-"`
-	closeOwned    func() error
 }
 
 func (ut *udpTracker) ID() string {
@@ -203,9 +201,6 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 }
 
 func (ut *udpTracker) Close() error {
-	if ut.closeOwned != nil {
-		return ut.closeOwned()
-	}
 	ut.manager.Leave(ut)
 	return ut.PacketConn.Close()
 }
@@ -222,7 +217,7 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 		manager:    manager,
 		TrackerInfo: &TrackerInfo{
 			UUID:          utils.NewUUIDV4(),
-			Start:         time.Now(),
+			Start:         localtime.At(time.Now()),
 			Metadata:      metadata,
 			Chain:         conn.Chains(),
 			ProviderChain: conn.ProviderChains(),
@@ -234,8 +229,12 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 	}
 
 	if pushToManager {
-		manager.PushUploaded(uploadTotal)
-		manager.PushDownloaded(downloadTotal)
+		if uploadTotal > 0 {
+			manager.PushUploaded(uploadTotal)
+		}
+		if downloadTotal > 0 {
+			manager.PushDownloaded(downloadTotal)
+		}
 	}
 
 	if rule != nil {
@@ -243,7 +242,6 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 		ut.TrackerInfo.RulePayload = rule.Payload()
 	}
 
-	ut.closeOwned = forwarding.Cleanup(metadata.RequestContext, func() error { manager.Leave(ut); return ut.PacketConn.Close() })
 	manager.Join(ut)
 	return ut
 }

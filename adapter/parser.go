@@ -1,24 +1,14 @@
 package adapter
 
 import (
-	"context"
-	"errors"
 	"fmt"
-	"time"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
-	"github.com/metacubex/mihomo/common/lifecycle"
 	"github.com/metacubex/mihomo/common/structure"
-	"github.com/metacubex/mihomo/component/configresources"
-	"github.com/metacubex/mihomo/component/dialer"
-	"github.com/metacubex/mihomo/component/proxydialer"
-	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 )
 
-var ErrUnsupportedProxyType = errors.New("unsupported proxy type")
-
-func ParseProxy(mapping map[string]any, options ...ProxyOption) (_ C.Proxy, retErr error) {
+func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error) {
 	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
 	proxyType, existType := mapping["type"].(string)
 	if !existType {
@@ -26,30 +16,10 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (_ C.Proxy, retE
 	}
 
 	opt := applyProxyOptions(options...)
-	var resources *lifecycle.Group
-	var release func()
-	if opt.ResourceOwner != nil {
-		resources = &lifecycle.Group{}
-		var err error
-		release, err = opt.ResourceOwner.Adopt(resources, opt.DeferResourceActivation)
-		if err != nil {
-			return nil, err
-		}
-		defer func() {
-			if retErr != nil {
-				retErr = errors.Join(retErr, resources.Close())
-				release()
-			}
-		}()
-	}
 	basicOption := outbound.BasicOption{
-		DialerForAPI:         opt.DialerForAPI,
-		PhysicalDialerForAPI: opt.PhysicalDialerForAPI,
-		ProxyLookupForAPI:    opt.ProxyLookupForAPI,
-		ResourceOwner:        resources,
-		DNSServiceForAPI:     opt.DNSServiceForAPI,
-		TunnelForAPI:         opt.TunnelForAPI,
-		ProviderName:         opt.ProviderName,
+		DialerForAPI: opt.DialerForAPI,
+		TunnelForAPI: opt.TunnelForAPI,
+		ProviderName: opt.ProviderName,
 	}
 
 	var (
@@ -240,7 +210,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (_ C.Proxy, retE
 		}
 		proxy, err = outbound.NewTailscale(*tailscaleOption)
 	case "zerotier":
-		zeroTierOption := &outbound.ZeroTierOption{BasicOption: basicOption}
+		zeroTierOption := &outbound.ZeroTierOption{BasicOption: basicOption, ReadPlanet: opt.ReadZeroTierPlanet}
 		err = decoder.Decode(mapping, zeroTierOption)
 		if err != nil {
 			break
@@ -254,24 +224,12 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (_ C.Proxy, retE
 		}
 		proxy, err = outbound.NewEasyTier(*easyTierOption)
 	default:
-		return nil, fmt.Errorf("%w: %s", ErrUnsupportedProxyType, proxyType)
+		return nil, fmt.Errorf("unsupport proxy type: %s", proxyType)
 	}
 
 	if err != nil {
 		return nil, err
 	}
-	// A constructor error may leave a typed nil in proxy. Only successful
-	// construction transfers ownership here; later wrapping failures must release
-	// that adapter without relying on a finalizer that has not been installed yet.
-	defer func() {
-		if retErr != nil {
-			var candidate configresources.Set
-			candidate.AddAdapter(proxy)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			retErr = errors.Join(retErr, candidate.Close(ctx))
-		}
-	}()
 
 	if muxMapping, muxExist := mapping["smux"].(map[string]any); muxExist {
 		muxOption := &outbound.SingMuxOption{}
@@ -280,38 +238,23 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (_ C.Proxy, retE
 			return nil, err
 		}
 		if muxOption.Enabled {
-			wrapped, err := outbound.NewSingMux(*muxOption, proxy)
+			proxy, err = outbound.NewSingMux(*muxOption, proxy)
 			if err != nil {
 				return nil, err
 			}
-			proxy = wrapped
 		}
 	}
 
-	if resources != nil {
-		proxy = &resourceOwnedAdapter{ProxyAdapter: proxy, resources: resources, release: release}
-	}
-	if opt.WrapAdapter != nil {
-		proxy = opt.WrapAdapter(proxy)
-	}
 	proxy = outbound.NewAutoCloseProxyAdapter(proxy)
 	return NewProxy(proxy), nil
 }
 
 type proxyOption struct {
-	DeferResourceActivation bool
-	DialerForAPI            C.Dialer
-	TunnelForAPI            C.Tunnel
-	ProviderName            string
-	PhysicalDialerForAPI    func([]dialer.Option) C.Dialer
-	ProxyLookupForAPI       proxydialer.ProxyLookup
-	ResourceOwner           *lifecycle.Group
-	DNSServiceForAPI        func() resolver.Service
-	WrapAdapter             func(outbound.ProxyAdapter) outbound.ProxyAdapter
-}
+	DialerForAPI C.Dialer
+	TunnelForAPI C.Tunnel
+	ProviderName string
 
-func WithDeferredResourceActivation() ProxyOption {
-	return func(opt *proxyOption) { opt.DeferResourceActivation = true }
+	ReadZeroTierPlanet func(string) ([]byte, error)
 }
 
 func applyProxyOptions(options ...ProxyOption) proxyOption {
@@ -324,30 +267,14 @@ func applyProxyOptions(options ...ProxyOption) proxyOption {
 
 type ProxyOption func(opt *proxyOption)
 
+func WithZeroTierPlanetReader(read func(string) ([]byte, error)) ProxyOption {
+	return func(opt *proxyOption) { opt.ReadZeroTierPlanet = read }
+}
+
 func WithDialerForAPI(dialer C.Dialer) ProxyOption {
 	return func(opt *proxyOption) {
 		opt.DialerForAPI = dialer
 	}
-}
-
-// WithPhysicalDialerForAPI composes a physical transport without replacing the
-// original dialer-proxy chain or the adapter's interface/IP/TFO/MPTCP options.
-func WithPhysicalDialerForAPI(factory func([]dialer.Option) C.Dialer) ProxyOption {
-	return func(opt *proxyOption) { opt.PhysicalDialerForAPI = factory }
-}
-
-func WithProxyLookupForAPI(lookup proxydialer.ProxyLookup) ProxyOption {
-	return func(opt *proxyOption) { opt.ProxyLookupForAPI = lookup }
-}
-
-func WithDNSServiceForAPI(service func() resolver.Service) ProxyOption {
-	return func(opt *proxyOption) { opt.DNSServiceForAPI = service }
-}
-
-// WithAdapterWrapper binds embedded API ownership before a parsed adapter is
-// exposed or leased. The wrapper must retain the adapter's Close obligation.
-func WithAdapterWrapper(wrap func(outbound.ProxyAdapter) outbound.ProxyAdapter) ProxyOption {
-	return func(opt *proxyOption) { opt.WrapAdapter = wrap }
 }
 
 func WithTunnelForAPI(tunnel C.Tunnel) ProxyOption {
@@ -360,8 +287,4 @@ func WithProviderName(name string) ProxyOption {
 	return func(opt *proxyOption) {
 		opt.ProviderName = name
 	}
-}
-
-func WithResourceOwner(owner *lifecycle.Group) ProxyOption {
-	return func(opt *proxyOption) { opt.ResourceOwner = owner }
 }

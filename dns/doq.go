@@ -184,23 +184,9 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 		return nil, err
 	}
 
-	cancelIO := func() {
+	stop := contextutils.AfterFunc(ctx, func() {
 		_ = stream.SetDeadline(time.Now()) // cancel any read or write operation on this stream
-	}
-	var stop func() bool
-	if resolverOwner(ctx) == nil {
-		stop = contextutils.AfterFunc(ctx, cancelIO)
-	} else {
-		callbackDone := make(chan struct{})
-		stopCallback := context.AfterFunc(ctx, func() { defer close(callbackDone); cancelIO() })
-		stop = func() bool {
-			stopped := stopCallback()
-			if !stopped {
-				<-callbackDone
-			}
-			return stopped
-		}
-	}
+	})
 	defer stop()
 
 	_, err = stream.Write(buf[:2+len(b)])
@@ -350,12 +336,6 @@ func (doq *dnsOverQUIC) openConnection(ctx context.Context) (quicConn *quic.Conn
 	if err != nil {
 		return nil, err
 	}
-	if owner := resolverOwner(ctx); owner != nil {
-		packetConn, err = owner.ownPacketConn(packetConn)
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	host, _, err := net.SplitHostPort(doq.addr)
 	if err != nil {
@@ -382,9 +362,6 @@ func (doq *dnsOverQUIC) openConnection(ctx context.Context) (quicConn *quic.Conn
 	transport := quic.Transport{Conn: packetConn}
 	transport.SetCreatedConn(true) // auto close conn
 	transport.SetSingleUse(true)   // auto close transport
-	if owner := resolverOwner(ctx); owner != nil {
-		owner.ownCloser(&transport)
-	}
 	quicConn, err = transport.Dial(ctx, &udpAddr, tlsConfig, doq.getQUICConfig())
 	if err != nil {
 		_ = packetConn.Close()

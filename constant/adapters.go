@@ -72,9 +72,6 @@ type Connection interface {
 	ProviderChains() Chain
 	AppendToChains(adapter ProxyAdapter)
 	RemoteDestination() string
-	// EgressType is the outbound that created this connection. Appending a
-	// selection group or changing its selection must not change this value.
-	EgressType() AdapterType
 }
 
 type Chain []string
@@ -124,6 +121,9 @@ type ProxyInfo struct {
 	RoutingMark  int
 	ProviderName string
 	DialerProxy  string
+
+	// InitialDialTimeout includes any protocol startup before the first stream.
+	InitialDialTimeout time.Duration `json:"-"`
 }
 
 type ProxyAdapter interface {

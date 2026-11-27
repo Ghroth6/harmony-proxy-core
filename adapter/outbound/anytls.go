@@ -156,7 +156,6 @@ func NewAnyTLS(option AnyTLSOption) (*AnyTLS, error) {
 		NameCertVerify:    option.NameCertVerify,
 		NextProtos:        option.ALPN,
 		FingerPrint:       option.Fingerprint,
-		ResourceOwner:     option.ResourceOwner,
 		Certificate:       option.Certificate,
 		PrivateKey:        option.PrivateKey,
 		ClientFingerprint: option.ClientFingerprint,

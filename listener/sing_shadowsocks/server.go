@@ -9,10 +9,8 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/sockopt"
-	"github.com/metacubex/mihomo/component/forwarding"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
-	"github.com/metacubex/mihomo/listener/internal/lifecycle"
 	"github.com/metacubex/mihomo/listener/jls"
 	"github.com/metacubex/mihomo/listener/restls"
 	embedSS "github.com/metacubex/mihomo/listener/shadowsocks"
@@ -41,18 +39,11 @@ type Listener struct {
 	udpListeners []net.PacketConn
 	service      shadowsocks.Service
 	simpleObfs   func(net.Conn) net.Conn
-	kcptun       *kcptun.Server
 }
 
 var _listener *Listener
 
 func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ C.MultiAddrListener, err error) {
-	ctx, finish, err := forwarding.AcquireConstruction(lifecycle.Context(tunnel))
-	if err != nil {
-		return nil, err
-	}
-	defer finish()
-	lc = forwarding.WrapListenConfig(lc)
 	var sl *Listener
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
@@ -60,9 +51,7 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 			inbound.WithSpecialRules(""),
 		}
 		defer func() {
-			if sl != nil && !sl.closed {
-				_listener = sl
-			}
+			_listener = sl
 		}()
 	}
 
@@ -79,7 +68,11 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 	}
 
 	sl = &Listener{}
-	defer lifecycle.Rollback(sl, &err)
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
 	sl.config = config
 
 	switch {
@@ -90,11 +83,8 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 	case common.Contains(shadowaead_2022.List, config.Cipher):
 		sl.service, err = shadowaead_2022.NewServiceWithPassword(config.Cipher, config.Password, udpTimeout, h, ntp.Now)
 	default:
-		fallback, err := embedSS.New(config, lc, tunnel, additions...)
-		if err != nil {
-			return nil, err
-		}
-		return fallback, nil
+		err = fmt.Errorf("shadowsocks: unsupported method: %s", config.Cipher)
+		return embedSS.New(config, lc, tunnel, additions...)
 	}
 	if err != nil {
 		return nil, err
@@ -148,9 +138,7 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 
 	var kcptunServer *kcptun.Server
 	if config.KcpTun.Enable {
-		kcptunServer = kcptun.NewServerContext(ctx, config.KcpTun.Config)
-		sl.kcptun = kcptunServer
-		forwarding.Cleanup(ctx, kcptunServer.Close)
+		kcptunServer = kcptun.NewServer(config.KcpTun.Config)
 		config.Udp = true
 	}
 
@@ -252,16 +240,20 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 
 func (l *Listener) Close() error {
 	l.closed = true
-	var errs []error
-	var err error
-	if l.kcptun != nil {
-		errs = append(errs, l.kcptun.Close())
+	var retErr error
+	for _, lis := range l.listeners {
+		err := lis.Close()
+		if err != nil {
+			retErr = err
+		}
 	}
-	l.listeners, err = lifecycle.CloseAll(l.listeners)
-	errs = append(errs, err)
-	l.udpListeners, err = lifecycle.CloseAll(l.udpListeners)
-	errs = append(errs, err)
-	return errors.Join(errs...)
+	for _, lis := range l.udpListeners {
+		err := lis.Close()
+		if err != nil {
+			retErr = err
+		}
+	}
+	return retErr
 }
 
 func (l *Listener) Config() string {

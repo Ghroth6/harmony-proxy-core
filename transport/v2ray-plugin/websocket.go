@@ -2,7 +2,6 @@ package obfs
 
 import (
 	"context"
-	"github.com/metacubex/mihomo/common/lifecycle"
 	"net"
 
 	"github.com/metacubex/mihomo/component/ca"
@@ -24,7 +23,6 @@ type Option struct {
 	SkipCertVerify           bool
 	NameCertVerify           string
 	Fingerprint              string
-	ResourceOwner            *lifecycle.Group
 	Certificate              string
 	PrivateKey               string
 	Mux                      bool
@@ -60,7 +58,6 @@ func NewV2rayObfs(ctx context.Context, conn net.Conn, option *Option) (net.Conn,
 			},
 			Fingerprint:    option.Fingerprint,
 			NameCertVerify: option.NameCertVerify,
-			ResourceOwner:  option.ResourceOwner,
 			Certificate:    option.Certificate,
 			PrivateKey:     option.PrivateKey,
 		})

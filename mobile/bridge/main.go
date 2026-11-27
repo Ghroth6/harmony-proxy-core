@@ -17,6 +17,16 @@ import (
 //export cb_abi_version_v1
 func cb_abi_version_v1() C.int32_t { return validation.ABIVersion }
 
+//export cb_core_identity_v1
+func cb_core_identity_v1(output **C.uint8_t, outputSize *C.uint32_t) C.int32_t {
+	if output == nil || outputSize == nil {
+		return 1
+	}
+	*output = nil
+	*outputSize = 0
+	return writeReceipt(validation.BuildIdentity(), output, outputSize)
+}
+
 //export cb_validate_v1
 func cb_validate_v1(input *C.uint8_t, inputSize C.uint32_t, operation *C.uint8_t, operationSize C.uint32_t, output **C.uint8_t, outputSize *C.uint32_t) (status C.int32_t) {
 	status = 1
@@ -37,14 +47,17 @@ func cb_validate_v1(input *C.uint8_t, inputSize C.uint32_t, operation *C.uint8_t
 	// pointers after this synchronous library call returns.
 	bytes := C.GoBytes(unsafe.Pointer(input), C.int(inputSize))
 	id := string(C.GoBytes(unsafe.Pointer(operation), C.int(operationSize)))
-	receipt := validation.Validate(id, bytes)
+	return writeReceipt(validation.Validate(id, bytes), output, outputSize)
+}
+
+func writeReceipt(receipt any, output **C.uint8_t, outputSize *C.uint32_t) C.int32_t {
 	encoded, err := json.Marshal(receipt)
 	if err != nil {
-		return
+		return 1
 	}
 	buffer := C.CBytes(encoded)
 	if buffer == nil {
-		return
+		return 1
 	}
 	*output = (*C.uint8_t)(buffer)
 	*outputSize = C.uint32_t(len(encoded))

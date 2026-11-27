@@ -21,20 +21,8 @@ func MakeBundleFile(path string) resource.BundleFile {
 	}
 }
 
-// MakeBundleFileIn uses the embedding application's fixed private resource root.
-func MakeBundleFileIn(root, path string) resource.BundleFile {
-	if path == "" {
-		return nil
-	}
-	return func() (fs.File, error) { return open(C.BundleMRSIn(root), path) }
-}
-
 func Open(path string) (fs.File, error) {
-	return open(C.Path.BundleMRS(), path)
-}
-
-func open(archive, path string) (fs.File, error) {
-	r, err := sevenzip.OpenReader(archive)
+	r, err := sevenzip.OpenReader(C.Path.BundleMRS())
 	if err != nil {
 		return nil, fmt.Errorf("open bundle file error: %w", err)
 	}

@@ -13,10 +13,8 @@ import (
 	"github.com/metacubex/mihomo/common/buf"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
-	"github.com/metacubex/mihomo/component/forwarding"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
-	"github.com/metacubex/mihomo/listener/internal/lifecycle"
 	"github.com/metacubex/mihomo/listener/jls"
 	"github.com/metacubex/mihomo/listener/restls"
 	"github.com/metacubex/mihomo/listener/shadowtls"
@@ -32,7 +30,6 @@ import (
 )
 
 type Listener struct {
-	cert      *lifecycle.Certificate
 	closed    bool
 	config    LC.AnyTLSServer
 	listeners []net.Listener
@@ -42,8 +39,6 @@ type Listener struct {
 }
 
 func New(config LC.AnyTLSServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
-	lc = forwarding.WrapListenConfig(lc)
-	var sl *Listener
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-ANYTLS"),
@@ -54,12 +49,9 @@ func New(config LC.AnyTLSServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 	var shadowTLSBuilder *shadowtls.Builder
 	var restlsBuilder *restls.Builder
 	var jlsBuilder *jls.Builder
-	certificate := &lifecycle.Certificate{}
-	defer lifecycle.Rollback(certificate, &err)
-
 	tlsConfig := &tls.Config{Time: ntp.Now}
 	if config.Certificate != "" && config.PrivateKey != "" {
-		certLoader, err := certificate.Load(config.Certificate, config.PrivateKey)
+		certLoader, err := ca.NewTLSKeyPairLoader(config.Certificate, config.PrivateKey)
 		if err != nil {
 			return nil, err
 		}
@@ -122,8 +114,7 @@ func New(config LC.AnyTLSServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 		}
 	}
 
-	sl = &Listener{
-		cert:      certificate,
+	sl := &Listener{
 		config:    config,
 		tlsConfig: tlsConfig,
 		userMap:   make(map[[32]byte]string),
@@ -141,6 +132,12 @@ func New(config LC.AnyTLSServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 		padding.UpdatePaddingScheme(padding.DefaultPaddingScheme, &sl.padding)
 	}
 
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
+
 	// Using sing handler can automatically handle UoT
 	h, err := sing.NewListenerHandler(sing.ListenerConfig{
 		Tunnel:    tunnel,
@@ -150,8 +147,6 @@ func New(config LC.AnyTLSServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 	if err != nil {
 		return nil, err
 	}
-
-	defer lifecycle.Rollback(sl, &err)
 
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr := addr
@@ -170,7 +165,7 @@ func New(config LC.AnyTLSServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 		} else if tlsConfig.GetCertificate != nil {
 			l = tls.NewListener(l, tlsConfig)
 		} else if !config.AllowInsecure {
-			return nil, errors.Join(errors.New("disallow using AnyTLS without certificates/shadow-tls/res-tls/jls/allow-insecure config"), lifecycle.Close(l))
+			return nil, errors.New("disallow using AnyTLS without certificates/shadow-tls/res-tls/jls/allow-insecure config")
 		}
 		sl.listeners = append(sl.listeners, l)
 
@@ -193,11 +188,14 @@ func New(config LC.AnyTLSServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 
 func (l *Listener) Close() error {
 	l.closed = true
-	errs := []error{l.cert.Close()}
-	var err error
-	l.listeners, err = lifecycle.CloseAll(l.listeners)
-	errs = append(errs, err)
-	return errors.Join(errs...)
+	var retErr error
+	for _, lis := range l.listeners {
+		err := lis.Close()
+		if err != nil {
+			retErr = err
+		}
+	}
+	return retErr
 }
 
 func (l *Listener) Config() string {

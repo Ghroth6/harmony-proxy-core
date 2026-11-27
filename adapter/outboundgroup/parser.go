@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/dlclark/regexp2"
 
@@ -17,9 +16,6 @@ import (
 )
 
 var (
-	// ErrProxyNotFound lets callers report a missing explicit member without
-	// exposing the input value carried in the error text.
-	ErrProxyNotFound     = errors.New("proxy reference not found")
 	errFormat            = errors.New("format error")
 	errType              = errors.New("unsupported type")
 	errMissProxy         = errors.New("`use` or `proxies` missing")
@@ -62,11 +58,6 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 	if groupOption.Type == "" || groupOption.Name == "" {
 		return nil, errFormat
 	}
-	// A nonpositive ticker duration panics in the health-check worker. Keep
-	// this timer guard; timeout and failure thresholds retain upstream semantics.
-	if groupOption.Interval < 0 || int64(groupOption.Interval) > int64((1<<63-1)/time.Second) {
-		return nil, errFormat
-	}
 
 	if _, ok := config["routing-mark"]; ok {
 		log.Errorln("The group [%s] with routing-mark configuration was removed, please set it directly on the proxy instead", groupOption.Name)
@@ -105,10 +96,7 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		if groupOption.Filter != "" {
 			var filterRegs []*regexp2.Regexp
 			for _, filter := range strings.Split(groupOption.Filter, "`") {
-				filterReg, err := regexp2.Compile(filter, regexp2.None)
-				if err != nil {
-					return nil, fmt.Errorf("%s: invalid filter regex: %w", groupName, err)
-				}
+				filterReg := regexp2.MustCompile(filter, regexp2.None)
 				filterRegs = append(filterRegs, filterReg)
 			}
 			for _, p := range AllProxies {
@@ -237,7 +225,7 @@ func getProxies(mapping map[string]C.Proxy, list []string) ([]C.Proxy, error) {
 	for _, name := range list {
 		p, ok := mapping[name]
 		if !ok {
-			return nil, fmt.Errorf("'%s' not found: %w", name, ErrProxyNotFound)
+			return nil, fmt.Errorf("'%s' not found", name)
 		}
 		ps = append(ps, p)
 	}

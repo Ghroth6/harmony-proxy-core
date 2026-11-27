@@ -3,7 +3,6 @@ package vmess
 import (
 	"context"
 	"errors"
-	"github.com/metacubex/mihomo/common/lifecycle"
 	"net"
 
 	"github.com/metacubex/mihomo/component/ca"
@@ -22,7 +21,6 @@ type TLSConfig struct {
 	SkipCertVerify    bool
 	NameCertVerify    string
 	FingerPrint       string
-	ResourceOwner     *lifecycle.Group
 	Certificate       string
 	PrivateKey        string
 	ClientFingerprint string
@@ -45,7 +43,6 @@ func (cfg *TLSConfig) ToStdConfig() (*tls.Config, error) {
 		},
 		Fingerprint:    cfg.FingerPrint,
 		NameCertVerify: cfg.NameCertVerify,
-		ResourceOwner:  cfg.ResourceOwner,
 		Certificate:    cfg.Certificate,
 		PrivateKey:     cfg.PrivateKey,
 	})
@@ -61,7 +58,6 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 			Password:          cfg.ShadowTLS.Password,
 			Host:              cfg.Host,
 			Fingerprint:       cfg.FingerPrint,
-			ResourceOwner:     cfg.ResourceOwner,
 			Certificate:       cfg.Certificate,
 			PrivateKey:        cfg.PrivateKey,
 			ClientFingerprint: cfg.ClientFingerprint,
@@ -101,7 +97,6 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 			NameCertVerify:     cfg.NameCertVerify,
 			ALPN:               cfg.NextProtos,
 			Fingerprint:        cfg.FingerPrint,
-			ResourceOwner:      cfg.ResourceOwner,
 			Certificate:        cfg.Certificate,
 			PrivateKey:         cfg.PrivateKey,
 			ClientFingerprint:  cfg.ClientFingerprint,

@@ -1,14 +1,17 @@
 // Package validation exposes the single read-only mobile validation operation.
-// It uses the upstream format decoder only. Complete semantic validation is
-// owned by mobile/policy and supplied resources, not a second whitelist.
+// It uses the upstream format decoder only. Preparing an effective
+// configuration also requires the client's settings and resource inputs.
 package validation
 
 import (
+	"bytes"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"strings"
 
 	"github.com/metacubex/mihomo/config"
+	"github.com/metacubex/mihomo/constant"
 )
 
 const (
@@ -21,6 +24,9 @@ const (
 // development builds identify themselves explicitly and cannot prove provenance.
 var SourceRevision = "development-unidentified"
 
+//go:embed upstream-revision.txt
+var upstreamRevision string
+
 type Diagnostic struct {
 	Code    string `json:"code"`
 	Field   string `json:"field"`
@@ -32,6 +38,11 @@ type CoreIdentity struct {
 	SourceRevision   string `json:"sourceRevision"`
 	UpstreamRevision string `json:"upstreamRevision"`
 	ABIVersion       int    `json:"abiVersion"`
+}
+
+type CoreBuildIdentity struct {
+	CoreIdentity
+	Version string `json:"version"`
 }
 
 type Receipt struct {
@@ -49,7 +60,12 @@ type Receipt struct {
 // Identity is the actual core build provenance shared by value-only mobile APIs.
 func Identity() CoreIdentity {
 	return CoreIdentity{Name: "Mihomo", SourceRevision: SourceRevision,
-		UpstreamRevision: "88dcbf7f1614a67c3b36b848ee3592dfa92ada36", ABIVersion: ABIVersion}
+		UpstreamRevision: strings.TrimSpace(upstreamRevision), ABIVersion: ABIVersion}
+}
+
+// BuildIdentity reports the version exported by the loaded Mihomo library.
+func BuildIdentity() CoreBuildIdentity {
+	return CoreBuildIdentity{CoreIdentity: Identity(), Version: constant.Version}
 }
 
 func Validate(operationID string, input []byte) (receipt Receipt) {
@@ -72,7 +88,7 @@ func Validate(operationID string, input []byte) (receipt Receipt) {
 		receipt.Diagnostics = []Diagnostic{{Code: "REQUEST_BOUNDS", Field: "", Message: "Validation request exceeds the operation or input limit."}}
 		return
 	}
-	if strings.TrimSpace(string(input)) == "" {
+	if len(bytes.TrimSpace(input)) == 0 {
 		receipt.Category = "invalid"
 		receipt.Diagnostics = []Diagnostic{{Code: "CONFIG_EMPTY", Field: "", Message: "Configuration is empty."}}
 		return

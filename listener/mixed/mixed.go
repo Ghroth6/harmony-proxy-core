@@ -10,12 +10,10 @@ import (
 	"github.com/metacubex/mihomo/component/auth"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
-	"github.com/metacubex/mihomo/component/forwarding"
 	C "github.com/metacubex/mihomo/constant"
 	authStore "github.com/metacubex/mihomo/listener/auth"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/http"
-	"github.com/metacubex/mihomo/listener/internal/lifecycle"
 	"github.com/metacubex/mihomo/listener/reality"
 	"github.com/metacubex/mihomo/listener/socks"
 	"github.com/metacubex/mihomo/ntp"
@@ -26,7 +24,6 @@ import (
 )
 
 type Listener struct {
-	cert     *lifecycle.Certificate
 	listener net.Listener
 	addr     string
 	closed   bool
@@ -45,15 +42,14 @@ func (l *Listener) Address() string {
 // Close implements C.Listener
 func (l *Listener) Close() error {
 	l.closed = true
-	return errors.Join(lifecycle.Close(l.listener), l.cert.Close())
+	return l.listener.Close()
 }
 
 func New(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
 	return NewWithConfig(LC.AuthServer{Enable: true, Listen: addr, AuthStore: authStore.Default}, inbound.NewListenConfig(), tunnel, additions...)
 }
 
-func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
-	lc = forwarding.WrapListenConfig(lc)
+func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
 	isDefault := false
 	if len(additions) == 0 {
 		isDefault = true
@@ -68,16 +64,11 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 		return nil, err
 	}
 
-	defer func() { lifecycle.Rollback(l, &err) }()
-
-	certificate := &lifecycle.Certificate{}
-	defer lifecycle.Rollback(certificate, &err)
-
 	tlsConfig := &tls.Config{Time: ntp.Now}
 	var realityBuilder *reality.Builder
 
 	if config.Certificate != "" && config.PrivateKey != "" {
-		certLoader, err := certificate.Load(config.Certificate, config.PrivateKey)
+		certLoader, err := ca.NewTLSKeyPairLoader(config.Certificate, config.PrivateKey)
 		if err != nil {
 			return nil, err
 		}
@@ -125,7 +116,6 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 	}
 
 	ml := &Listener{
-		cert:     certificate,
 		listener: l,
 		addr:     config.Listen,
 	}

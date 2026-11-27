@@ -2,17 +2,17 @@ package provider
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"runtime"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/common/yaml"
+	"github.com/metacubex/mihomo/component/localtime"
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -62,9 +62,18 @@ type mrsRuleStrategy interface {
 }
 
 type baseProvider struct {
-	strategyMu sync.RWMutex
-	behavior   P.RuleBehavior
-	strategy   ruleStrategy
+	behavior P.RuleBehavior
+	strategy atomic.Pointer[strategySnapshot]
+}
+
+type strategySnapshot struct{ value ruleStrategy }
+
+func (bp *baseProvider) setStrategy(value ruleStrategy) {
+	bp.strategy.Store(&strategySnapshot{value})
+}
+
+func (bp *baseProvider) currentStrategy() ruleStrategy {
+	return bp.strategy.Load().value
 }
 
 func (bp *baseProvider) Type() P.ProviderType {
@@ -76,71 +85,22 @@ func (bp *baseProvider) Behavior() P.RuleBehavior {
 }
 
 func (bp *baseProvider) Count() int {
-	bp.strategyMu.RLock()
-	defer bp.strategyMu.RUnlock()
-	return bp.strategy.Count()
+	return bp.currentStrategy().Count()
 }
 
 func (bp *baseProvider) Match(metadata *C.Metadata, helper C.RuleMatchHelper) bool {
-	bp.strategyMu.RLock()
-	defer bp.strategyMu.RUnlock()
-	return bp.strategy != nil && bp.strategy.Match(metadata, helper)
+	strategy := bp.currentStrategy()
+	return strategy != nil && strategy.Match(metadata, helper)
 }
 
 func (bp *baseProvider) Strategy() any {
-	bp.strategyMu.RLock()
-	defer bp.strategyMu.RUnlock()
-	return bp.strategy
+	return bp.currentStrategy()
 }
 
 type ruleSetProvider struct {
 	baseProvider
 	*resource.Fetcher[ruleStrategy]
-	format       P.RuleFormat
-	notifyMu     sync.Mutex
-	notifyClosed bool
-	notifyWG     sync.WaitGroup
-	notifyDone   chan struct{}
-}
-
-func (rp *ruleSetProvider) Cancel() {
-	rp.notifyMu.Lock()
-	if !rp.notifyClosed {
-		rp.notifyClosed = true
-		go func() { rp.notifyWG.Wait(); close(rp.notifyDone) }()
-	}
-	rp.notifyMu.Unlock()
-	rp.Fetcher.Cancel()
-}
-
-func (rp *ruleSetProvider) Wait(ctx context.Context) error {
-	if err := rp.Fetcher.Wait(ctx); err != nil {
-		return err
-	}
-	select {
-	case <-rp.notifyDone:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (rp *ruleSetProvider) Close() error { rp.Cancel(); return rp.Wait(context.Background()) }
-
-func (rp *ruleSetProvider) notify(owner P.RuleProvider) {
-	rp.notifyMu.Lock()
-	if rp.notifyClosed {
-		rp.notifyMu.Unlock()
-		return
-	}
-	rp.notifyWG.Add(1)
-	rp.notifyMu.Unlock()
-	go func() {
-		defer rp.notifyWG.Done()
-		if rp.Context().Err() == nil && tunnel != nil {
-			tunnel.RuleUpdateCallback().EmitSync(owner)
-		}
-	}()
+	format P.RuleFormat
 }
 
 type RuleSetProvider struct {
@@ -165,7 +125,7 @@ func (rp *ruleSetProvider) MarshalJSON() ([]byte, error) {
 			Name:        rp.Fetcher.Name(),
 			RuleCount:   rp.Count(),
 			Type:        rp.Type().String(),
-			UpdatedAt:   rp.UpdatedAt(),
+			UpdatedAt:   localtime.At(rp.UpdatedAt()),
 			VehicleType: rp.VehicleType().String(),
 		})
 }
@@ -180,29 +140,24 @@ func NewRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleForma
 		baseProvider: baseProvider{
 			behavior: behavior,
 		},
-		format:     format,
-		notifyDone: make(chan struct{}),
+		format: format,
 	}
 
-	var wrapper *RuleSetProvider
 	onUpdate := func(strategy ruleStrategy) {
-		rp.strategyMu.Lock()
-		rp.strategy = strategy
-		rp.strategyMu.Unlock()
-		// Register before leaving the short fetcher commit. The provider joins
-		// selected observers without holding the fetcher's commit lock.
-		rp.notify(wrapper)
+		rp.setStrategy(strategy)
+		tunnel.RuleUpdateCallback().Emit(rp)
 	}
 
-	rp.strategy = newStrategy(behavior, parse)
+	strategy := newStrategy(behavior, parse)
 	if len(payload) > 0 { // using as fallback rules
-		rp.strategy = rulesParseInline(payload, rp.strategy)
+		strategy = rulesParseInline(payload, strategy)
 	}
+	rp.setStrategy(strategy)
 	rp.Fetcher = resource.NewFetcher(name, interval, vehicle, bundleFile, func(bytes []byte) (ruleStrategy, error) {
 		return rulesParse(bytes, newStrategy(behavior, parse), format)
 	}, onUpdate)
 
-	wrapper = &RuleSetProvider{
+	wrapper := &RuleSetProvider{
 		rp,
 	}
 
@@ -370,10 +325,10 @@ func (i *inlineProvider) MarshalJSON() ([]byte, error) {
 		providerForApi{
 			Behavior:    i.behavior.String(),
 			Name:        i.Name(),
-			RuleCount:   i.strategy.Count(),
+			RuleCount:   i.Count(),
 			Type:        i.Type().String(),
 			VehicleType: i.VehicleType().String(),
-			UpdatedAt:   i.updateAt,
+			UpdatedAt:   localtime.At(i.updateAt),
 			Payload:     i.payload,
 		})
 }
@@ -382,13 +337,12 @@ func NewInlineProvider(name string, behavior P.RuleBehavior, payload []string, p
 	ip := &inlineProvider{
 		baseProvider: baseProvider{
 			behavior: behavior,
-			strategy: newStrategy(behavior, parse),
 		},
 		payload:  payload,
 		name:     name,
 		updateAt: time.Now(),
 	}
-	ip.strategy = rulesParseInline(payload, ip.strategy)
+	ip.setStrategy(rulesParseInline(payload, newStrategy(behavior, parse)))
 
 	wrapper := &InlineProvider{
 		ip,

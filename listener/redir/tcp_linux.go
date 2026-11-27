@@ -9,7 +9,6 @@ import (
 	"unsafe"
 
 	"github.com/metacubex/mihomo/transport/socks5"
-	"github.com/metacubex/sing/common"
 
 	"golang.org/x/sys/unix"
 )
@@ -20,7 +19,7 @@ const (
 )
 
 func parserPacket(conn net.Conn) (socks5.Addr, error) {
-	c, ok := common.Cast[*net.TCPConn](conn)
+	c, ok := conn.(*net.TCPConn)
 	if !ok {
 		return nil, errors.New("only work with TCP connection")
 	}

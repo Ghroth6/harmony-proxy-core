@@ -5,9 +5,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
-	"github.com/metacubex/mihomo/common/event"
 	"github.com/metacubex/mihomo/common/xsync"
-	"github.com/metacubex/mihomo/component/forwarding"
 	"github.com/metacubex/mihomo/component/memory"
 )
 
@@ -28,7 +26,6 @@ func init() {
 }
 
 type Manager struct {
-	created       event.Bus[Tracker]
 	connections   xsync.Map[string, Tracker]
 	uploadTemp    atomic.Int64
 	downloadTemp  atomic.Int64
@@ -37,15 +34,11 @@ type Manager struct {
 	uploadTotal   atomic.Int64
 	downloadTotal atomic.Int64
 	pid           int32
-	memory        atomic.Uint64
+	memory        uint64
 }
 
 func (m *Manager) Join(c Tracker) {
-	if !forwarding.Publish(c.Info().Metadata.RequestContext, func() { m.connections.Store(c.ID(), c) }) {
-		_ = c.Close()
-		return
-	}
-	m.created.Emit(c)
+	m.connections.Store(c.ID(), c)
 }
 
 func (m *Manager) Leave(c Tracker) {
@@ -85,7 +78,7 @@ func (m *Manager) Total() (up, down int64) {
 
 func (m *Manager) Memory() uint64 {
 	m.updateMemory()
-	return m.memory.Load()
+	return m.memory
 }
 
 func (m *Manager) Snapshot() *Snapshot {
@@ -98,7 +91,7 @@ func (m *Manager) Snapshot() *Snapshot {
 		UploadTotal:   m.uploadTotal.Load(),
 		DownloadTotal: m.downloadTotal.Load(),
 		Connections:   connections,
-		Memory:        m.memory.Load(),
+		Memory:        m.memory,
 	}
 }
 
@@ -107,7 +100,7 @@ func (m *Manager) updateMemory() {
 	if err != nil {
 		return
 	}
-	m.memory.Store(stat.RSS)
+	m.memory = stat.RSS
 }
 
 func (m *Manager) ResetStatistic() {

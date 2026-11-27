@@ -41,28 +41,18 @@ type Pool struct {
 
 // Lookup return a fake ip with host
 func (p *Pool) Lookup(host string) netip.Addr {
-	ip, _ := p.LookupWithError(host)
-	return ip
-}
-
-// LookupWithError rejects use outside the scoped owner's lifetime. Persistence
-// failures use the upstream warning policy and do not withdraw DNS admission.
-func (p *Pool) LookupWithError(host string) (netip.Addr, error) {
 	p.mux.Lock()
 	defer p.mux.Unlock()
 
 	// RFC4343: DNS Case Insensitive, we SHOULD return result with all cases.
 	host = strings.ToLower(host)
-	if scoped, ok := p.store.(*scopedStore); ok {
-		return scoped.lookup(p, host)
-	}
 	if ip, exist := p.store.GetByHost(host); exist {
-		return ip, nil
+		return ip
 	}
 
 	ip := p.get(host)
 	p.store.PutByHost(host, ip)
-	return ip, nil
+	return ip
 }
 
 // LookBack return host with the fake ip
@@ -98,21 +88,27 @@ func (p *Pool) IPNet() netip.Prefix {
 
 // CloneFrom clone cache from old pool
 func (p *Pool) CloneFrom(o *Pool) {
+	p.mux.Lock()
+	defer p.mux.Unlock()
+
+	o.mux.Lock()
+	defer o.mux.Unlock()
+
 	o.store.CloneTo(p.store)
+
+	// the allocation state only matches the cloned entries if both pools cover the same range
+	if o.first == p.first && o.last == p.last {
+		p.offset, p.cycle = o.offset, o.cycle
+	}
 }
 
-func (p *Pool) next() netip.Addr {
+func (p *Pool) get(host string) netip.Addr {
 	p.offset = p.offset.Next()
 
 	if !p.offset.Less(p.last) {
 		p.cycle = true
 		p.offset = p.first
 	}
-	return p.offset
-}
-
-func (p *Pool) get(host string) netip.Addr {
-	p.next()
 
 	if p.cycle || p.store.Exist(p.offset) {
 		p.store.DelByIP(p.offset)
@@ -132,6 +128,8 @@ func (p *Pool) FlushFakeIP() error {
 }
 
 func (p *Pool) StoreState() {
+	p.mux.Lock()
+	defer p.mux.Unlock()
 	if s, ok := p.store.(*cachefileStore); ok {
 		s.PutByHost(offsetKey, p.offset)
 		if p.cycle {
@@ -168,10 +166,6 @@ type Options struct {
 	// Persistence will save the data to disk.
 	// Size will not work and record will be fully stored.
 	Persistence bool
-
-	// ScopedPersistence replaces the daemon-global cache only when supplied by
-	// the mobile candidate's trusted resource owner. It stays inactive in New.
-	ScopedPersistence *ScopedPersistence
 }
 
 // New return Pool instance
@@ -196,15 +190,7 @@ func New(options Options) (*Pool, error) {
 		ipnet:   options.IPNet,
 	}
 	if options.Persistence {
-		if options.ScopedPersistence != nil {
-			var err error
-			pool.store, err = options.ScopedPersistence.register(pool)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			pool.store = newCachefileStore(cachefile.Cache(), options.IPNet)
-		}
+		pool.store = newCachefileStore(cachefile.Cache(), options.IPNet)
 	} else {
 		pool.store = newMemoryStore(options.Size)
 	}

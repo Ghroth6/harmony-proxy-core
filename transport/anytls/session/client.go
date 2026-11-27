@@ -2,7 +2,6 @@ package session
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -11,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/mihomo/component/forwarding"
 	"github.com/metacubex/mihomo/transport/anytls/padding"
 	"github.com/metacubex/mihomo/transport/anytls/skiplist"
 	"github.com/metacubex/mihomo/transport/anytls/util"
@@ -20,7 +18,6 @@ import (
 type Client struct {
 	die       context.Context
 	dieCancel context.CancelFunc
-	idleDone  <-chan struct{}
 
 	dialOut util.DialOutFunc
 
@@ -31,11 +28,6 @@ type Client struct {
 
 	sessions     map[uint64]*Session
 	sessionsLock sync.Mutex
-	closed       bool
-	creating     sync.WaitGroup
-	reaping      sync.WaitGroup
-	closeOnce    sync.Once
-	closeErr     error
 
 	padding *atomic.Pointer[padding.PaddingFactory]
 
@@ -64,31 +56,24 @@ func NewClient(ctx context.Context, dialOut util.DialOutFunc, _padding *atomic.P
 	c.die, c.dieCancel = context.WithCancel(ctx)
 	c.idleSession = skiplist.NewSkipList[uint64, *Session]()
 	if !c.disableReuse {
-		c.idleDone = util.StartRoutine(c.die, idleSessionCheckInterval, c.idleCleanup)
+		util.StartRoutine(c.die, idleSessionCheckInterval, c.idleCleanup)
 	}
 	return c
 }
 
 func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
-	c.sessionsLock.Lock()
-	if c.closed || c.die.Err() != nil {
-		c.sessionsLock.Unlock()
+	select {
+	case <-c.die.Done():
 		return nil, io.ErrClosedPipe
+	default:
 	}
-	c.creating.Add(1)
-	c.sessionsLock.Unlock()
-	defer c.creating.Done()
-	ctx, finishNetwork, err := forwarding.AcquireManagementNetwork(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer finishNetwork()
 
 	var session *Session
 	var stream *Stream
+	var err error
 
 	if !c.disableReuse {
-		session = c.getIdleSession(forwarding.ManagementNetworkGeneration(ctx))
+		session = c.getIdleSession()
 	}
 	if session == nil {
 		session, err = c.createSession(ctx)
@@ -98,86 +83,58 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 	}
 	stream, err = session.OpenStream()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create stream: %w", errors.Join(err, session.Close()))
+		session.Close()
+		return nil, fmt.Errorf("failed to create stream: %w", err)
 	}
 
-	stream.setDieHook(func() {
+	stream.dieHook = func() {
 		// If Session is not closed, put this Stream to pool
 		if !session.IsClosed() {
 			if c.disableReuse {
-				session.close()
+				session.Close()
 				return
 			}
 
 			select {
 			case <-c.die.Done():
 				// Now client has been closed
-				session.close()
+				session.Close()
 			default:
 				c.idleSessionLock.Lock()
-				if !session.IsClosed() && c.die.Err() == nil {
-					session.idleSince = time.Now()
-					c.idleSession.Insert(math.MaxUint64-session.seq, session)
-				}
+				session.idleSince = time.Now()
+				c.idleSession.Insert(math.MaxUint64-session.seq, session)
 				c.idleSessionLock.Unlock()
 			}
 		}
-	})
-	if c.die.Err() != nil || session.IsClosed() {
-		return nil, errors.Join(io.ErrClosedPipe, session.Close())
 	}
 
 	return stream, nil
 }
 
-func (c *Client) getIdleSession(networkID uint64) *Session {
-	for {
-		c.idleSessionLock.Lock()
-		var idle *Session
-		if !c.idleSession.IsEmpty() {
-			it := c.idleSession.Iterate()
-			idle = it.Value()
-			c.idleSession.Remove(it.Key())
-		}
-		c.idleSessionLock.Unlock()
-		if idle == nil || idle.networkID == networkID {
-			return idle
-		}
-		// Its physical network path has already been retired. The receiver
-		// may observe EOF later, so IsClosed alone cannot protect reuse. Keep
-		// the normal session cleanup registration; never retry protocol errors.
-		idle.close()
+func (c *Client) getIdleSession() (idle *Session) {
+	c.idleSessionLock.Lock()
+	if !c.idleSession.IsEmpty() {
+		it := c.idleSession.Iterate()
+		idle = it.Value()
+		c.idleSession.Remove(it.Key())
 	}
+	c.idleSessionLock.Unlock()
+	return
 }
 
 func (c *Client) createSession(ctx context.Context) (*Session, error) {
-	ctx, cancel := context.WithCancel(ctx)
+	dialContext, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stop := context.AfterFunc(c.die, cancel)
-	if c.die.Err() != nil {
-		cancel()
-	}
-	ctx, release := forwarding.SharedDialContext(ctx)
-	defer release()
-	underlying, err := c.dialOut(ctx)
-	if underlying == nil {
-		stop()
-		cancel()
+	defer stop()
+	underlying, err := c.dialOut(dialContext)
+	if err != nil {
 		return nil, err
 	}
 
 	session := NewClientSession(underlying, c.padding, c.clientMetadata)
 	session.seq = c.sessionCounter.Add(1)
-	session.networkID = forwarding.ManagementNetworkGeneration(ctx)
-	c.sessionsLock.Lock()
-	c.sessions[session.seq] = session
-	c.reaping.Add(1)
-	closed := c.closed || c.die.Err() != nil
-	c.sessionsLock.Unlock()
-	go func() {
-		defer c.reaping.Done()
-		<-session.done
-		stop()
-		cancel()
+	session.dieHook = func() {
 		if !c.disableReuse {
 			c.idleSessionLock.Lock()
 			c.idleSession.Remove(math.MaxUint64 - session.seq)
@@ -185,58 +142,39 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 		}
 
 		c.sessionsLock.Lock()
-		if session.closeErr == nil {
-			delete(c.sessions, session.seq)
-		}
-		// A failed session remains owned for Close to report. It is no longer
-		// reusable, but does not cancel unrelated sessions or future creation.
+		delete(c.sessions, session.seq)
 		c.sessionsLock.Unlock()
-	}()
-	if closed || err != nil || ctx.Err() != nil {
-		if err == nil {
-			err = ctx.Err()
-			if closed || err == nil {
-				err = io.ErrClosedPipe
-			}
-		}
-		return nil, errors.Join(err, session.Close())
 	}
+
+	c.sessionsLock.Lock()
+	if c.die.Err() != nil {
+		c.sessionsLock.Unlock()
+		_ = underlying.Close()
+		return nil, net.ErrClosed
+	}
+	c.sessions[session.seq] = session
+	c.sessionsLock.Unlock()
 
 	session.Run()
 	return session, nil
 }
 
 func (c *Client) Close() error {
-	c.closeOnce.Do(func() {
-		c.sessionsLock.Lock()
-		c.closed = true
-		c.dieCancel()
-		for _, session := range c.sessions {
-			session.close()
-		}
-		c.sessionsLock.Unlock()
-		if c.idleDone != nil {
-			<-c.idleDone
-		}
-		// A dialer may ignore cancellation and return a connection late. Its
-		// creator closes that connection before releasing this registration.
-		c.creating.Wait()
-		c.reaping.Wait()
-		c.sessionsLock.Lock()
-		sessions := make([]*Session, 0, len(c.sessions))
-		for _, session := range c.sessions {
-			sessions = append(sessions, session)
-		}
-		c.sessionsLock.Unlock()
-		var failures []error
-		for _, session := range sessions {
-			if err := session.Close(); err != nil {
-				failures = append(failures, err)
-			}
-		}
-		c.closeErr = errors.Join(failures...)
-	})
-	return c.closeErr
+	c.dieCancel()
+
+	c.sessionsLock.Lock()
+	sessionToClose := make([]*Session, 0, len(c.sessions))
+	for _, session := range c.sessions {
+		sessionToClose = append(sessionToClose, session)
+	}
+	c.sessions = make(map[uint64]*Session)
+	c.sessionsLock.Unlock()
+
+	for _, session := range sessionToClose {
+		session.Close()
+	}
+
+	return nil
 }
 
 func (c *Client) idleCleanup() {

@@ -10,7 +10,7 @@ import (
 	"github.com/metacubex/mihomo/common/arc"
 	"github.com/metacubex/mihomo/common/lru"
 	"github.com/metacubex/mihomo/common/singleflight"
-	"github.com/metacubex/mihomo/component/forwarding"
+	"github.com/metacubex/mihomo/component/localtime"
 	"github.com/metacubex/mihomo/component/platformnetwork"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/trie"
@@ -40,7 +40,6 @@ type result struct {
 }
 
 type Resolver struct {
-	owner                 *ResolverOwner
 	ipv6                  bool
 	ipv6Timeout           time.Duration
 	main                  []dnsClient
@@ -56,16 +55,14 @@ type Resolver struct {
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
 	ch := make(chan []netip.Addr, 1)
-	if !r.launch(ctx, func(ctx context.Context) {
+	go func() {
 		defer close(ch)
 		ip, err := r.lookupIP(ctx, host, D.TypeAAAA)
 		if err != nil {
 			return
 		}
 		ch <- ip
-	}) {
-		close(ch)
-	}
+	}()
 
 	ips, err = r.lookupIP(ctx, host, D.TypeA)
 	if err == nil {
@@ -82,7 +79,7 @@ func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []
 
 func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr, err error) {
 	ch := make(chan []netip.Addr, 1)
-	if !r.launch(ctx, func(ctx context.Context) {
+	go func() {
 		defer close(ch)
 		ip, err := r.lookupIP(ctx, host, D.TypeAAAA)
 		if err != nil {
@@ -90,9 +87,7 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
 		}
 
 		ch <- ip
-	}) {
-		close(ch)
-	}
+	}()
 
 	ips, err = r.lookupIP(ctx, host, D.TypeA)
 	var waitIPv6 *time.Timer
@@ -156,40 +151,49 @@ func (r *Resolver) ResolveECH(ctx context.Context, host string) ([]byte, error) 
 	return nil, errors.New("no ECH config found in DNS records")
 }
 
+type networkEpoch struct {
+	generation uint64
+	managed    bool
+}
+
+func (e networkEpoch) current() bool {
+	generation, managed := platformnetwork.Generation()
+	return generation == e.generation && managed == e.managed
+}
+
+var errDNSNetworkChanged = errors.New("DNS network snapshot changed")
+
 // ExchangeContext a batch of dns request with context.Context, and it use cache
 func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
-	if r.owner != nil {
-		var finish func()
-		ctx, finish, err = r.owner.begin(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer finish()
-	}
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
+	q := m.Question[0]
+	key := q.String()
+	generation, managed := platformnetwork.Generation()
+	epoch := networkEpoch{generation: generation, managed: managed}
+	if managed {
+		key = strconv.FormatUint(generation, 10) + ":" + key
+	}
 	continueFetch := false
-	sharedCtx := forwarding.SharedManagementNetworkContext(ctx)
 	defer func() {
-		// A cancelled waiter has already joined an independently owned worker;
-		// exchangeWithoutCache keeps it running (and monitors its retry) to fill
-		// the cache. Starting another refresh here can duplicate a successful
-		// query if this goroutine runs after that worker leaves singleflight.
-		if continueFetch {
-			r.launch(sharedCtx, func(ctx context.Context) {
-				ctx, cancel := context.WithTimeout(ctx, resolver.DefaultDNSTimeout)
+		if !epoch.current() {
+			msg, err = nil, errDNSNetworkChanged
+			return
+		}
+		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 				defer cancel()
-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
-			})
+				_, _ = r.exchangeWithoutCache(ctx, m, key, epoch) // refresh only this generation's cache
+			}()
 		}
 	}()
 
-	q := m.Question[0]
 	domain := msgToDomain(m)
-	msg, expireTime, hit := getMsgFromCache(r.cache, networkQuestionKey(q))
+	msg, expireTime, hit := getMsgFromCache(r.cache, key)
 	if hit {
-		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
+		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), localtime.At(expireTime).Format("2006-01-02 15:04:05"))
 		now := time.Now()
 		if expireTime.Before(now) {
 			setMsgTTL(msg, uint32(1)) // Continue fetch
@@ -200,47 +204,37 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 		}
 		return
 	}
-	return r.exchangeWithoutCache(ctx, m)
+	return r.exchangeWithoutCache(ctx, m, key, epoch)
 }
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
-func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, key string, epoch networkEpoch) (msg *D.Msg, err error) {
 	q := m.Question[0]
-	key := networkQuestionKey(q)
 
 	retryNum := 0
 	retryMax := 3
-	sharedCtx := forwarding.SharedManagementNetworkContext(ctx)
-	groupKey := strconv.FormatUint(forwarding.ManagementNetworkGeneration(sharedCtx), 10) + ":" + key
-	fn := func(sharedCtx context.Context) (result *D.Msg, err error) {
-		ctx, finish, err := forwarding.AcquireManagementNetwork(sharedCtx)
-		if err != nil {
-			return &D.Msg{MsgHdr: D.MsgHdr{Opcode: retryMax}}, err
+	fn := func() (result *D.Msg, err error) {
+		if !epoch.current() {
+			return &D.Msg{MsgHdr: D.MsgHdr{Opcode: retryMax}}, errDNSNetworkChanged
 		}
-		defer finish()
-		ctx, cancel := context.WithTimeout(ctx, resolver.DefaultDNSTimeout) // independent of individual waiters
+		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
 		defer cancel()
 		cache := false
 
 		defer func() {
-			if err == nil && cache {
-				commit := func() error {
-					return forwarding.CommitManagementNetwork(ctx, func() error {
-						putMsgToCache(r.cache, q, key, result)
-						return nil
-					})
-				}
-				if r.owner != nil {
-					err = r.owner.commit(commit)
-				} else {
-					err = commit()
-				}
+			if !epoch.current() {
+				result, err = &D.Msg{MsgHdr: D.MsgHdr{Opcode: retryMax}}, errDNSNetworkChanged
+				return
 			}
 			if err != nil {
 				result = &D.Msg{}
 				result.Opcode = retryNum
 				retryNum++
 				return
+			}
+
+			if cache {
+				putMsgToCache(r.cache, q, key, result)
 			}
 		}()
 
@@ -258,7 +252,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		return
 	}
 
-	ch := r.exchangeGroup(sharedCtx, groupKey, fn)
+	ch := r.group.DoChan(key, fn)
 
 	var result singleflight.Result[*D.Msg]
 
@@ -270,20 +264,20 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		case result = <-ch: // maybe ctxDone and chFinish in same time, get DoChan's result as much as possible
 			break
 		default:
-			r.launch(sharedCtx, func(context.Context) { // monitor is part of this instance.
+			go func() { // start a retrying monitor in background
 				result := <-ch
 				ret, err, shared := result.Val, result.Err, result.Shared
 				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.exchangeGroup(sharedCtx, groupKey, fn)
+					r.group.DoChan(key, fn)
 				}
-			})
+			}()
 			return nil, ctx.Err()
 		}
 	}
 
 	ret, err, shared := result.Val, result.Err, result.Shared
 	if err != nil && !shared && ret.Opcode < retryMax { // retry
-		r.exchangeGroup(sharedCtx, groupKey, fn)
+		r.group.DoChan(key, fn)
 	}
 
 	if err == nil {
@@ -294,13 +288,6 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	}
 
 	return
-}
-
-func networkQuestionKey(q D.Question) string {
-	if generation, enabled := platformnetwork.Generation(); enabled {
-		return "network:" + strconv.FormatUint(generation, 10) + ":" + q.String()
-	}
-	return q.String()
 }
 
 func (r *Resolver) matchPolicy(m *D.Msg) []dnsClient {
@@ -420,23 +407,10 @@ func (r *Resolver) lookupIP(ctx context.Context, host string, dnsType uint16) (i
 
 func (r *Resolver) asyncExchange(ctx context.Context, client []dnsClient, msg *D.Msg) <-chan *result {
 	ch := make(chan *result, 1)
-	ctx, finish, err := forwarding.AcquireManagementNetwork(ctx)
-	if err != nil {
-		ch <- &result{Error: err}
-		return ch
-	}
-	if !r.launch(ctx, func(ctx context.Context) {
-		defer finish()
+	go func() {
 		res, _, err := batchExchange(ctx, client, msg)
 		ch <- &result{Msg: res, Error: err}
-	}) {
-		finish()
-		err := ctx.Err()
-		if err == nil {
-			err = ErrResolverRetired
-		}
-		ch <- &result{Error: err}
-	}
+	}()
 	return ch
 }
 
@@ -527,7 +501,6 @@ type Policy struct {
 }
 
 type Config struct {
-	Owner                *ResolverOwner
 	Main, Fallback       []NameServer
 	Default              []NameServer
 	ProxyServer          []NameServer
@@ -584,13 +557,9 @@ func NewResolverFromClient(client dnsClient) *Resolver {
 
 func NewResolver(config Config) (rs Resolvers) {
 	defaultResolver := &Resolver{
-		owner:       config.Owner,
 		main:        transform(config.Default, nil),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
-	}
-	for _, client := range defaultResolver.main {
-		config.Owner.ownClient(client)
 	}
 
 	var nameServerCache []struct {
@@ -618,7 +587,6 @@ func NewResolver(config Config) (rs Resolvers) {
 					continue
 				}
 				dc = built[0]
-				config.Owner.ownClient(dc)
 			}
 			nameServerCache = append(nameServerCache, struct {
 				NameServer
@@ -659,7 +627,6 @@ func NewResolver(config Config) (rs Resolvers) {
 	}
 
 	r := &Resolver{
-		owner:       config.Owner,
 		ipv6:        config.IPv6,
 		main:        cacheTransform(config.Main),
 		cache:       config.newCache(),
@@ -671,7 +638,6 @@ func NewResolver(config Config) (rs Resolvers) {
 
 	if len(config.ProxyServer) != 0 {
 		rs.ProxyResolver = &Resolver{
-			owner:       config.Owner,
 			ipv6:        config.IPv6,
 			main:        cacheTransform(config.ProxyServer),
 			cache:       config.newCache(),
@@ -682,7 +648,6 @@ func NewResolver(config Config) (rs Resolvers) {
 
 	if len(config.DirectServer) != 0 {
 		rs.DirectResolver = &Resolver{
-			owner:       config.Owner,
 			ipv6:        config.IPv6,
 			main:        cacheTransform(config.DirectServer),
 			cache:       config.newCache(),

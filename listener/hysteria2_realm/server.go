@@ -7,16 +7,13 @@ import (
 	"net"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
-	"github.com/metacubex/mihomo/component/forwarding"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
-	"github.com/metacubex/mihomo/listener/internal/lifecycle"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
 
@@ -25,14 +22,11 @@ import (
 )
 
 type Listener struct {
-	cert       *lifecycle.Certificate
-	closeMu    sync.Mutex
-	config     LC.Hysteria2RealmServer
-	listeners  []net.Listener
-	servers    []*http.Server
-	server     *server
-	cancel     func()
-	reaperDone chan struct{}
+	closed    bool
+	config    LC.Hysteria2RealmServer
+	listeners []net.Listener
+	server    *server
+	cancel    func()
 }
 
 const (
@@ -44,7 +38,6 @@ const (
 func DefaultALPN() []string { return []string{"h2", "http/1.1"} }
 
 func New(config LC.Hysteria2RealmServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
-	lc = forwarding.WrapListenConfig(lc)
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-HYSTERIA2-REALM"),
@@ -64,12 +57,9 @@ func New(config LC.Hysteria2RealmServer, lc C.InboundListenConfig, tunnel C.Tunn
 		realmIDPattern: pat,
 	})
 
-	certificate := &lifecycle.Certificate{}
-	defer lifecycle.Rollback(certificate, &err)
-
 	tlsConfig := &tls.Config{Time: ntp.Now}
 	if config.Certificate != "" && config.PrivateKey != "" {
-		certLoader, err := certificate.Load(config.Certificate, config.PrivateKey)
+		certLoader, err := ca.NewTLSKeyPairLoader(config.Certificate, config.PrivateKey)
 		if err != nil {
 			return nil, err
 		}
@@ -98,8 +88,12 @@ func New(config LC.Hysteria2RealmServer, lc C.InboundListenConfig, tunnel C.Tunn
 		tlsConfig.ClientCAs = pool
 	}
 
-	sl := &Listener{config: config, server: s, cert: certificate}
-	defer lifecycle.Rollback(sl, &err)
+	sl := &Listener{config: config, server: s}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
 
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr := addr
@@ -118,37 +112,29 @@ func New(config LC.Hysteria2RealmServer, lc C.InboundListenConfig, tunnel C.Tunn
 			Handler:           s.routes(),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
-		sl.servers = append(sl.servers, srv)
 
 		go srv.Serve(l)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	sl.cancel = cancel
-	sl.reaperDone = make(chan struct{})
-	go func() {
-		defer close(sl.reaperDone)
-		s.reaper(ctx)
-	}()
+	go s.reaper(ctx)
 
 	return sl, nil
 }
 
 func (l *Listener) Close() error {
-	l.closeMu.Lock()
-	defer l.closeMu.Unlock()
-	errs := []error{l.cert.Close()}
-	var err error
-	l.listeners, err = lifecycle.CloseAll(l.listeners)
-	errs = append(errs, err)
-	// Listener.Close only stops admission. HTTP owns accepted keep-alive and
-	// event-stream connections, so use its existing Close to end them too.
-	l.servers, err = lifecycle.CloseAll(l.servers)
-	errs = append(errs, err)
+	l.closed = true
+	var retErr error
+	for _, lis := range l.listeners {
+		err := lis.Close()
+		if err != nil {
+			retErr = err
+		}
+	}
 	if l.cancel != nil {
 		l.cancel()
-		<-l.reaperDone
 	}
-	return errors.Join(errs...)
+	return retErr
 }
 
 func (l *Listener) Config() string {

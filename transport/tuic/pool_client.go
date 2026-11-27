@@ -3,189 +3,204 @@ package tuic
 import (
 	"context"
 	"errors"
-	list "github.com/bahlo/generic-list-go"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/tuic/types"
-	"net"
-	"sync"
-	"time"
+
+	list "github.com/bahlo/generic-list-go"
+	"github.com/metacubex/quic-go"
 )
 
 type PoolClient struct {
-	newClientOptionV4      *ClientOptionV4
-	newClientOptionV5      *ClientOptionV5
-	dialFn                 DialFunc
-	mu                     sync.Mutex
-	tcpClients, udpClients list.List[Client]
-	ctx                    context.Context
-	cancel                 context.CancelFunc
-	closed                 bool
-	pending                sync.WaitGroup
-	closeOnce              sync.Once
-	closeErr               error
-}
+	newClientOptionV4 *ClientOptionV4
+	newClientOptionV5 *ClientOptionV5
 
-func (t *PoolClient) begin(parent context.Context) (context.Context, func(), error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed {
-		return nil, nil, types.ClientClosed
-	}
-	ctx, cancel := context.WithCancel(parent)
-	stop := context.AfterFunc(t.ctx, cancel)
-	t.pending.Add(1)
-	return ctx, func() { stop(); cancel(); t.pending.Done() }, nil
+	dialFn          DialFunc
+	tcpClients      list.List[Client]
+	tcpClientsMutex sync.Mutex
+	udpClients      list.List[Client]
+	udpClientsMutex sync.Mutex
+	closed          atomic.Bool
+	closeOnce       sync.Once
+	lifetime        context.Context
+	cancel          context.CancelFunc
 }
 
 func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {
-	ctx, finish, err := t.begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer finish()
-	client, err := t.getClient(false, false)
-	if err != nil {
-		return nil, err
+	client := t.getClient(false)
+	if client == nil {
+		return nil, types.ClientClosed
 	}
 	conn, err := client.DialContext(ctx, metadata)
 	if errors.Is(err, TooManyOpenStreams) {
-		client, err = t.getClient(false, true)
-		if err == nil {
-			conn, err = client.DialContext(ctx, metadata)
+		client = t.newClient(false)
+		if client == nil {
+			return nil, types.ClientClosed
 		}
+		conn, err = client.DialContext(ctx, metadata)
 	}
 	if err != nil {
 		return nil, err
 	}
-	t.mu.Lock()
-	closed := t.closed
-	t.mu.Unlock()
-	if closed {
-		return nil, errors.Join(types.ClientClosed, conn.Close())
-	}
-	return N.NewRefConn(conn, t), nil
+	return N.NewRefConn(conn, t), err
 }
 
 func (t *PoolClient) ListenPacket(ctx context.Context, metadata *C.Metadata) (net.PacketConn, error) {
-	ctx, finish, err := t.begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer finish()
-	client, err := t.getClient(true, false)
-	if err != nil {
-		return nil, err
+	client := t.getClient(true)
+	if client == nil {
+		return nil, types.ClientClosed
 	}
 	pc, err := client.ListenPacket(ctx, metadata)
 	if errors.Is(err, TooManyOpenStreams) {
-		client, err = t.getClient(true, true)
-		if err == nil {
-			pc, err = client.ListenPacket(ctx, metadata)
+		client = t.newClient(true)
+		if client == nil {
+			return nil, types.ClientClosed
 		}
+		pc, err = client.ListenPacket(ctx, metadata)
 	}
 	if err != nil {
 		return nil, err
-	}
-	t.mu.Lock()
-	closed := t.closed
-	t.mu.Unlock()
-	if closed {
-		return nil, errors.Join(types.ClientClosed, pc.Close())
 	}
 	return N.NewRefPacketConn(pc, t), nil
 }
 
-func (t *PoolClient) getClient(udp, forceNew bool) (Client, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed {
-		return nil, types.ClientClosed
-	}
-	clients := &t.tcpClients
-	if udp {
-		clients = &t.udpClients
-	}
-	var best Client
-	if !forceNew {
-		for it := clients.Front(); it != nil; it = it.Next() {
-			if best == nil || it.Value.OpenStreams() < best.OpenStreams() {
-				best = it.Value
-			}
-		}
-	}
-	for it := clients.Front(); it != nil; {
-		next := it.Next()
-		client := it.Value
-		if client != best && client.OpenStreams() == 0 && time.Since(client.LastVisited()) > 30*time.Minute {
-			clients.Remove(it)
-			// Retain cleanup until pool shutdown, but never wait for protocol
-			// workers while holding the lock needed by new requests and Close.
-			t.pending.Add(1)
-			go func(client Client) {
-				defer t.pending.Done()
-				err := client.Close()
-				t.mu.Lock()
-				t.closeErr = errors.Join(t.closeErr, err)
-				t.mu.Unlock()
-			}(client)
-		}
-		it = next
-	}
-	if best == nil {
-		if t.newClientOptionV4 != nil {
-			best = NewClientV4(t.newClientOptionV4, udp, t.dialFn)
-		} else {
-			best = NewClientV5(t.newClientOptionV5, udp, t.dialFn)
-		}
-		clients.PushFront(best)
-	}
-	best.SetLastVisited(time.Now())
-	return best, nil
-}
-
-// Close rejects new streams, cancels pending construction, and closes all
-// established clients. It waits for construction and protocol workers to end.
+// A retired proxy owns these pools, including streams still using a client.
 func (t *PoolClient) Close() error {
 	t.closeOnce.Do(func() {
-		t.mu.Lock()
-		t.closed = true
+		t.closed.Store(true)
 		t.cancel()
-		var clients []Client
-		for _, group := range []*list.List[Client]{&t.tcpClients, &t.udpClients} {
-			for it := group.Front(); it != nil; it = it.Next() {
-				clients = append(clients, it.Value)
-			}
-		}
-		t.mu.Unlock()
-		var wg sync.WaitGroup
-		for _, client := range clients {
-			wg.Add(1)
-			go func(client Client) {
-				defer wg.Done()
-				err := client.Close()
-				t.mu.Lock()
-				t.closeErr = errors.Join(t.closeErr, err)
-				t.mu.Unlock()
-			}(client)
-		}
-		wg.Wait()
-		t.pending.Wait()
+		shutdownClients(&t.tcpClients, &t.tcpClientsMutex)
+		shutdownClients(&t.udpClients, &t.udpClientsMutex)
 	})
-	return t.closeErr
+	return nil
+}
+
+func (t *PoolClient) dial(ctx context.Context) (*quic.Conn, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(t.lifetime, cancel)
+	defer stop()
+	return t.dialFn(ctx)
+}
+
+func shutdownClients(clients *list.List[Client], mutex *sync.Mutex) {
+	mutex.Lock()
+	var retired []Client
+	for node := clients.Front(); node != nil; node = node.Next() {
+		if node.Value != nil {
+			retired = append(retired, node.Value)
+		}
+	}
+	*clients = list.List[Client]{}
+	mutex.Unlock()
+	for _, client := range retired {
+		client.Shutdown()
+	}
+}
+
+func (t *PoolClient) newClient(udp bool) (client Client) {
+	clients := &t.tcpClients
+	clientsMutex := &t.tcpClientsMutex
+	if udp {
+		clients = &t.udpClients
+		clientsMutex = &t.udpClientsMutex
+	}
+
+	clientsMutex.Lock()
+	defer clientsMutex.Unlock()
+	if t.closed.Load() {
+		return nil
+	}
+
+	if t.newClientOptionV4 != nil {
+		client = NewClientV4(t.newClientOptionV4, udp, t.dial)
+	} else {
+		client = NewClientV5(t.newClientOptionV5, udp, t.dial)
+	}
+
+	client.SetLastVisited(time.Now())
+
+	clients.PushFront(client)
+	return client
+}
+
+func (t *PoolClient) getClient(udp bool) Client {
+	if t.closed.Load() {
+		return nil
+	}
+	clients := &t.tcpClients
+	clientsMutex := &t.tcpClientsMutex
+	if udp {
+		clients = &t.udpClients
+		clientsMutex = &t.udpClientsMutex
+	}
+	var bestClient Client
+
+	func() {
+		clientsMutex.Lock()
+		defer clientsMutex.Unlock()
+		for it := clients.Front(); it != nil; {
+			client := it.Value
+			if client == nil {
+				next := it.Next()
+				clients.Remove(it)
+				it = next
+				continue
+			}
+			if bestClient == nil {
+				bestClient = client
+			} else {
+				if client.OpenStreams() < bestClient.OpenStreams() {
+					bestClient = client
+				}
+			}
+			it = it.Next()
+		}
+		for it := clients.Front(); it != nil; {
+			client := it.Value
+			if client != bestClient && client.OpenStreams() == 0 && time.Now().Sub(client.LastVisited()) > 30*time.Minute {
+				client.Close()
+				next := it.Next()
+				clients.Remove(it)
+				it = next
+				continue
+			}
+			it = it.Next()
+		}
+	}()
+
+	if bestClient == nil {
+		return t.newClient(udp)
+	} else {
+		bestClient.SetLastVisited(time.Now())
+		return bestClient
+	}
 }
 
 func NewPoolClientV4(clientOption *ClientOptionV4, dialFn DialFunc) *PoolClient {
-	ctx, cancel := context.WithCancel(context.Background())
-	p := &PoolClient{dialFn: dialFn, ctx: ctx, cancel: cancel}
+	lifetime, cancel := context.WithCancel(context.Background())
+	p := &PoolClient{
+		dialFn:   dialFn,
+		lifetime: lifetime,
+		cancel:   cancel,
+	}
 	newClientOption := *clientOption
 	p.newClientOptionV4 = &newClientOption
 	return p
 }
 
 func NewPoolClientV5(clientOption *ClientOptionV5, dialFn DialFunc) *PoolClient {
-	ctx, cancel := context.WithCancel(context.Background())
-	p := &PoolClient{dialFn: dialFn, ctx: ctx, cancel: cancel}
+	lifetime, cancel := context.WithCancel(context.Background())
+	p := &PoolClient{
+		dialFn:   dialFn,
+		lifetime: lifetime,
+		cancel:   cancel,
+	}
 	newClientOption := *clientOption
 	p.newClientOptionV5 = &newClientOption
 	return p

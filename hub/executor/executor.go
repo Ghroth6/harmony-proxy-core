@@ -1,7 +1,7 @@
 package executor
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -83,39 +83,18 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 
 // ApplyConfig dispatch configure to all parts without ExternalController
 func ApplyConfig(cfg *config.Config, force bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := ApplyConfigContext(ctx, cfg, force); err != nil {
-		log.Errorln("Apply configuration: %v", err)
-	}
+	applyConfig(cfg, force, true)
 }
 
-// ApplyConfigContext retires non-reused configuration resources before any new
-// routing/provider map is published. Retirement failure preserves old ownership.
-func ApplyConfigContext(ctx context.Context, cfg *config.Config, force bool) error {
-	if cfg == nil {
-		return fmt.Errorf("nil configuration")
-	}
+// ApplyConfigSuspended prepares the configuration and its enabled listeners.
+// External ingress stays suspended until the caller confirms its resources.
+func ApplyConfigSuspended(cfg *config.Config, force bool) error {
+	return applyConfig(cfg, force, false)
+}
+
+func applyConfig(cfg *config.Config, force, activate bool) error {
 	mux.Lock()
 	defer mux.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := cfg.CheckCandidate(); err != nil {
-		return err
-	}
-	reused := providerSet(&config.Config{Providers: tunnel.Providers(), RuleProviders: tunnel.RuleProviders()})
-	if err := retireConfigLocked(ctx, cfg); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := cfg.TransferToRuntime(); err != nil {
-		return err
-	}
-	appliedCandidate = cfg
-	generation := configGeneration.Add(1)
 	log.SetLevel(cfg.General.LogLevel)
 
 	tunnel.OnSuspend()
@@ -129,14 +108,24 @@ func ApplyConfigContext(ctx context.Context, cfg *config.Config, force bool) err
 
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
-	updateProxies(cfg.Proxies, cfg.Providers)
+	previousProxies, previousProviders := tunnel.SwapProxies(cfg.Proxies, cfg.Providers)
+	var proxyCleanup error
+	if !activate {
+		proxyCleanup = config.ReleaseProxyState(previousProxies, previousProviders)
+	}
 	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
-	updateDNS(cfg.DNS, cfg.General.IPv6)
+	dnsCleanup := updateDNS(cfg.DNS, cfg.General.IPv6, !activate)
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
-	updateListeners(cfg.General, cfg.Listeners, force)
+	var listenerCleanup error
+	if activate {
+		listener.PatchInboundListeners(cfg.Listeners, tunnel.Tunnel, true)
+	} else {
+		listenerCleanup = listener.PatchBoundInboundListeners(cfg.Listeners, tunnel.Tunnel)
+	}
+	updateListeners(cfg.General, force)
 	updateTun(cfg.General) // tun should not care "force"
 	updateIPTables(cfg)
 	updateTunnels(cfg.Tunnels)
@@ -144,15 +133,21 @@ func ApplyConfigContext(ctx context.Context, cfg *config.Config, force bool) err
 	tunnel.OnInnerLoading()
 
 	initInnerTcp()
-	loadProvider(cfg.Providers, generation, reused)
+	loadProvider(cfg.Providers)
 	updateProfile(cfg)
-	loadProvider(cfg.RuleProviders, generation, reused)
-	tunnel.OnRunning()
-	updateUpdater(cfg)
+	loadProvider(cfg.RuleProviders)
+	runtime.GC()
+	if activate {
+		tunnel.OnRunning()
+	} else {
+		tunnel.OnSuspend()
+	}
+	if activate {
+		updateUpdater(cfg)
+	}
 
 	resolver.ResetConnection()
-	retiringConfig = nil
-	return nil
+	return errors.Join(proxyCleanup, listenerCleanup, dnsCleanup)
 }
 
 func initInnerTcp() {
@@ -216,8 +211,7 @@ func GetGeneral() *config.General {
 	return general
 }
 
-func updateListeners(general *config.General, listeners map[string]C.InboundListener, force bool) {
-	listener.PatchInboundListeners(listeners, tunnel.Tunnel, true)
+func updateListeners(general *config.General, force bool) {
 	if !force {
 		return
 	}
@@ -268,17 +262,14 @@ func updateNTP(c *config.NTP) {
 	}
 }
 
-func updateDNS(c *config.DNS, generalIPv6 bool) {
+func updateDNS(c *config.DNS, generalIPv6 bool, checked bool) error {
 	if !c.Enable {
 		resolver.DefaultResolver = nil
 		resolver.DefaultHostMapper = nil
 		resolver.DefaultService = nil
 		resolver.ProxyServerHostResolver = nil
 		resolver.DirectHostResolver = nil
-		if err := dns.ReCreateServer("", nil, nil); err != nil {
-			log.Errorln("Stop DNS server error: %s", err)
-		}
-		return
+		return applyDNSListener("", nil, nil, checked)
 	}
 
 	ipv6 := c.IPv6 && generalIPv6
@@ -335,24 +326,26 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 
 	lc := inbound.NewListenConfig()
 	lc.SetRouteMark(c.ListenRoutingMark)
-	if err := dns.ReCreateServer(c.Listen, lc, s); err != nil {
-		log.Errorln("Apply DNS server configuration error: %s", err)
+	return applyDNSListener(c.Listen, lc, s, checked)
+}
+
+func applyDNSListener(address string, listener C.InboundListenConfig, service resolver.Service, checked bool) error {
+	if checked {
+		return dns.ReCreateCheckedServer(address, listener, service)
 	}
+	dns.ReCreateServer(address, listener, service)
+	return nil
 }
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
 	resolver.DefaultHosts = resolver.NewHosts(tree)
 }
 
-func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
-	tunnel.UpdateProxies(proxies, providers)
-}
-
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
 	tunnel.UpdateRules(rules, subRules, ruleProviders)
 }
 
-func loadProvider[T P.Provider](providers map[string]T, generation uint64, retained ...map[P.Provider]struct{}) {
+func loadProvider[T P.Provider](providers map[string]T) {
 	load := func(pv T) {
 		name := pv.Name()
 		if pv.VehicleType() == P.Compatible {
@@ -361,8 +354,7 @@ func loadProvider[T P.Provider](providers map[string]T, generation uint64, retai
 			log.Infoln("Start initial provider %s", name)
 		}
 
-		err := pv.Initial()
-		if err != nil {
+		if err := pv.Initial(); err != nil {
 			switch pv.Type() {
 			case P.Proxy:
 				{
@@ -374,20 +366,11 @@ func loadProvider[T P.Provider](providers map[string]T, generation uint64, retai
 				}
 			}
 		}
-		providerInitializations.Emit(ProviderInitializationEvent{
-			Name: name, Type: pv.Type(), VehicleType: pv.VehicleType(),
-			Generation: generation, Succeeded: err == nil, Err: err,
-		})
 	}
 
 	wg := sync.WaitGroup{}
 	ch := make(chan struct{}, concurrentCount)
 	for _, pv := range providers {
-		if len(retained) != 0 {
-			if _, reused := retained[0][pv]; reused {
-				continue
-			}
-		}
 		pv := pv
 		wg.Add(1)
 		ch <- struct{}{}
@@ -442,13 +425,19 @@ func updateGeneral(general *config.General, logging bool) {
 	tunnel.SetFindProcessMode(general.FindProcessMode)
 	resolver.DisableIPv6 = !general.IPv6
 
-	updateOutboundSettings(general)
+	dialer.SetTcpConcurrent(general.TCPConcurrent)
 	if logging && general.TCPConcurrent {
 		log.Infoln("Use tcp concurrent")
 	}
 
 	inbound.SetTfo(general.InboundTfo)
 	inbound.SetMPTCP(general.InboundMPTCP)
+
+	keepalive.SetKeepAliveIdle(time.Duration(general.KeepAliveIdle) * time.Second)
+	keepalive.SetKeepAliveInterval(time.Duration(general.KeepAliveInterval) * time.Second)
+	keepalive.SetDisableKeepAlive(general.DisableKeepAlive)
+
+	adapter.UnifiedDelay.Store(general.UnifiedDelay)
 
 	dialer.DefaultInterface.Store(general.Interface)
 	dialer.DefaultRoutingMark.Store(int32(general.RoutingMark))
@@ -465,16 +454,6 @@ func updateGeneral(general *config.General, logging bool) {
 	geodata.SetGeoSiteUrl(general.GeoXUrl.GeoSite)
 	geodata.SetMmdbUrl(general.GeoXUrl.Mmdb)
 	geodata.SetASNUrl(general.GeoXUrl.ASN)
-}
-
-// These upstream engine preferences also apply to the platform-owned mobile
-// ingress. Listener, device-route and scoped geodata publication stay separate.
-func updateOutboundSettings(general *config.General) {
-	dialer.SetTcpConcurrent(general.TCPConcurrent)
-	keepalive.SetKeepAliveIdle(time.Duration(general.KeepAliveIdle) * time.Second)
-	keepalive.SetKeepAliveInterval(time.Duration(general.KeepAliveInterval) * time.Second)
-	keepalive.SetDisableKeepAlive(general.DisableKeepAlive)
-	adapter.UnifiedDelay.Store(general.UnifiedDelay)
 	mihomoHttp.SetUA(general.GlobalUA)
 	resource.SetETag(general.ETagSupport)
 }

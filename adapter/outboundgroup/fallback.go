@@ -23,6 +23,8 @@ type Fallback struct {
 	expectedStatus string
 }
 
+func (f *Fallback) HealthCheckURL() string { return f.testUrl }
+
 func (f *Fallback) Now() string {
 	proxy := f.findAliveProxy(false)
 	return proxy.Name()
@@ -138,12 +140,7 @@ func (f *Fallback) Set(name string) error {
 
 	f.selected = name
 	if !p.AliveForTestUrl(f.testUrl) {
-		root, finish, err := f.healthWorker()
-		if err != nil {
-			return err
-		}
-		defer finish()
-		ctx, cancel := context.WithTimeout(root, time.Millisecond*time.Duration(5000))
+		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
 		defer cancel()
 		expectedStatus, _ := utils.NewUnsignedRanges[uint16](f.expectedStatus)
 		_, _ = p.URLTest(ctx, f.testUrl, expectedStatus)

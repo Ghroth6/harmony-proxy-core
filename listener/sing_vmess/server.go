@@ -10,10 +10,8 @@ import (
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
-	"github.com/metacubex/mihomo/component/forwarding"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
-	"github.com/metacubex/mihomo/listener/internal/lifecycle"
 	"github.com/metacubex/mihomo/listener/jls"
 	"github.com/metacubex/mihomo/listener/reality"
 	"github.com/metacubex/mihomo/listener/restls"
@@ -36,7 +34,6 @@ import (
 )
 
 type Listener struct {
-	cert      *lifecycle.Certificate
 	closed    bool
 	config    LC.VmessServer
 	listeners []net.Listener
@@ -46,7 +43,6 @@ type Listener struct {
 var _listener *Listener
 
 func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
-	lc = forwarding.WrapListenConfig(lc)
 	var sl *Listener
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
@@ -54,7 +50,9 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			inbound.WithSpecialRules(""),
 		}
 		defer func() {
-			if sl != nil && !sl.closed {
+			if err != nil {
+				_listener = nil
+			} else {
 				_listener = sl
 			}
 		}()
@@ -97,17 +95,17 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		return nil, err
 	}
 
-	sl = &Listener{config: config, service: service}
-	defer lifecycle.Rollback(sl, &err)
+	sl = &Listener{false, config, nil, service}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
 
 	httpServer := http.Server{
 		IdleTimeout: 30 * time.Second,
 		Protocols:   new(http.Protocols),
 	}
-	certificate := &lifecycle.Certificate{}
-	sl.cert = certificate
-	defer lifecycle.Rollback(certificate, &err)
-
 	tlsConfig := &tls.Config{Time: ntp.Now}
 	var shadowTLSBuilder *shadowtls.Builder
 	var restlsBuilder *restls.Builder
@@ -116,7 +114,7 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 	var tlsMirrorBuilder *tlsmirror.Builder
 
 	if config.Certificate != "" && config.PrivateKey != "" {
-		certLoader, err := certificate.Load(config.Certificate, config.PrivateKey)
+		certLoader, err := ca.NewTLSKeyPairLoader(config.Certificate, config.PrivateKey)
 		if err != nil {
 			return nil, err
 		}
@@ -267,7 +265,6 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 				_ = pc.Close()
 				return nil, err
 			}
-			l = forwarding.WrapListener(l)
 		} else {
 			l, err = lc.Listen(context.Background(), "tcp", addr)
 			if err != nil {
@@ -288,10 +285,9 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			l = tls.NewListener(l, tlsConfig)
 		}
 		if config.MekyaConfig.Enable {
-			outer := l
 			l, err = mekya.Listen(context.Background(), l, config.MekyaConfig.Build())
 			if err != nil {
-				return nil, errors.Join(err, lifecycle.Close(outer))
+				return nil, err
 			}
 		}
 		sl.listeners = append(sl.listeners, l)
@@ -319,16 +315,19 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 }
 
 func (l *Listener) Close() error {
-	wasClosed := l.closed
 	l.closed = true
-	errs := []error{l.cert.Close()}
-	var err error
-	l.listeners, err = lifecycle.CloseAll(l.listeners)
-	errs = append(errs, err)
-	if !wasClosed {
-		errs = append(errs, lifecycle.Close(l.service))
+	var retErr error
+	for _, lis := range l.listeners {
+		err := lis.Close()
+		if err != nil {
+			retErr = err
+		}
 	}
-	return errors.Join(errs...)
+	err := l.service.Close()
+	if err != nil {
+		retErr = err
+	}
+	return retErr
 }
 
 func (l *Listener) Config() string {

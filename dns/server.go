@@ -3,7 +3,6 @@ package dns
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -12,17 +11,25 @@ import (
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
+
 	D "github.com/miekg/dns"
 )
 
-var dnsDefaultTTL uint32 = 600
+var (
+	serverMu sync.Mutex
+	address  string
+	server   *Server
+
+	dnsDefaultTTL uint32 = 600
+)
 
 type Server struct {
-	mu      sync.RWMutex
-	service resolver.Service
-	run     *externalRun
-	tcp     *dnsEndpoint
-	udp     *dnsEndpoint
+	serviceMu sync.RWMutex
+	service   resolver.Service
+	context   context.Context
+	cancel    context.CancelFunc
+	tcpServer *dnsSocket
+	udpServer *dnsSocket
 }
 
 type serverHandler struct {
@@ -31,255 +38,184 @@ type serverHandler struct {
 }
 
 func (s serverHandler) ServeDNS(w D.ResponseWriter, r *D.Msg) {
-	ctx, finish, err := s.run.begin(context.Background())
-	if err != nil {
-		return
-	}
-	defer finish()
-	s.mu.RLock()
+	s.serviceMu.RLock()
 	service := s.service
-	s.mu.RUnlock()
-	msg, err := service.ServeMsg(ctx, r)
-	// A resolver may finish concurrently with cancellation or ignore its context.
-	// Never publish its late result into a retired external run.
-	if ctx.Err() != nil {
-		return
-	}
+	s.serviceMu.RUnlock()
+	msg, err := service.ServeMsg(s.context, r)
 	if err != nil {
-		msg = new(D.Msg)
-		msg.SetRcode(r, D.RcodeServerFailure)
+		m := new(D.Msg)
+		m.SetRcode(r, D.RcodeServerFailure)
+		_ = w.WriteMsg(m)
+		return
 	}
 	if s.isUDP {
+		// Honor the client's UDP size, including the default without OPT.
 		msg.Truncate(resolver.RequestUDPSize(r))
 	}
 	msg.Compress = true
 	_ = w.WriteMsg(msg)
 }
 
-func (s *Server) UDPHandler() D.Handler { return serverHandler{Server: s, isUDP: true} }
-func (s *Server) TCPHandler() D.Handler { return serverHandler{Server: s} }
-func (s *Server) SetService(service resolver.Service) {
-	s.mu.Lock()
-	s.service = service
-	s.mu.Unlock()
+func (s *Server) UDPHandler() D.Handler {
+	return serverHandler{Server: s, isUDP: true}
 }
 
-// ReCreateServer applies the external DNS configuration. In managed mode it
-// records the next run's configuration without opening ingress. Internal
-// resolver/service globals are deliberately not owned here.
-func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) error {
-	external.opMu.Lock()
-	defer external.opMu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
-	defer cancel()
-	if err := external.stop(ctx); err != nil {
-		return err
+func (s *Server) TCPHandler() D.Handler {
+	return serverHandler{Server: s, isUDP: false}
+}
+
+func (s *Server) SetService(service resolver.Service) {
+	s.serviceMu.Lock()
+	defer s.serviceMu.Unlock()
+	s.service = service
+}
+
+func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
+	if err := reCreateServer(addr, lc, service, false); err != nil {
+		log.Errorln("DNS server cleanup error: %s", err.Error())
 	}
-	external.config = externalConfig{addr: addr, lc: lc, service: service}
-	if external.isManaged() {
+}
+
+// ReCreateCheckedServer requires both socket acquisitions for mobile runtime
+// readiness. A failed acquisition is observable through ListenerReady.
+func ReCreateCheckedServer(addr string, lc C.InboundListenConfig, service resolver.Service) error {
+	return reCreateServer(addr, lc, service, true)
+}
+
+func reCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service, requireBoth bool) error {
+	serverMu.Lock()
+	defer serverMu.Unlock()
+	if addr != "" && addr == address && service != nil && server.usable(requireBoth) {
+		server.SetService(service)
 		return nil
 	}
-	return external.start(context.Background())
-}
-
-// closeOwner retains a failed close for an explicit cleanup retry. Library
-// deferred closes cannot hide a failure or erase the resource reference.
-type closeOwner struct {
-	mu        sync.Mutex
-	close     func() error
-	attempted bool
-	err       error
-}
-
-func (o *closeOwner) Close() error { return o.tryClose(false) }
-func (o *closeOwner) tryClose(retry bool) error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.attempted && (!retry || o.err == nil) {
-		return o.err
-	}
-	o.attempted = true
-	o.err = o.close()
-	if errors.Is(o.err, net.ErrClosed) {
-		o.err = nil
-	}
-	return o.err
-}
-
-type ownedDNSConn struct {
-	net.Conn
-	owner    closeOwner
-	released func()
-}
-
-func (c *ownedDNSConn) Close() error {
-	err := c.owner.Close()
-	if err == nil {
-		c.released()
-	}
-	return err
-}
-
-type ownedDNSListener struct {
-	net.Listener
-	owner closeOwner
-	mu    sync.Mutex
-	conns map[*ownedDNSConn]struct{}
-}
-
-func (l *ownedDNSListener) Close() error { return l.owner.Close() }
-func (l *ownedDNSListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	owned := &ownedDNSConn{Conn: c, owner: closeOwner{close: c.Close}}
-	owned.released = func() { l.mu.Lock(); delete(l.conns, owned); l.mu.Unlock() }
-	l.mu.Lock()
-	l.conns[owned] = struct{}{}
-	l.mu.Unlock()
-	return owned, nil
-}
-func (l *ownedDNSListener) closeConnections() error {
-	l.mu.Lock()
-	conns := make([]*ownedDNSConn, 0, len(l.conns))
-	for c := range l.conns {
-		conns = append(conns, c)
-	}
-	l.mu.Unlock()
-	var errs []error
-	for _, c := range conns {
-		if err := c.owner.tryClose(true); err != nil {
-			errs = append(errs, err)
-		} else {
-			c.released()
+	if server != nil {
+		err := server.close()
+		server, address = nil, ""
+		if err != nil {
+			return err
 		}
 	}
-	return errors.Join(errs...)
+	if addr == "" || lc == nil || service == nil {
+		return nil
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if port == "0" || port == "" || err != nil {
+		log.Errorln("Invalid DNS listen address")
+		return nil
+	}
+	packet, err := lc.ListenPacket(context.Background(), "udp", addr)
+	if err != nil {
+		log.Errorln("Start DNS server(UDP) error: %s", err.Error())
+		if requireBoth {
+			return nil
+		}
+	}
+	tcp, err := lc.Listen(context.Background(), "tcp", addr)
+	if err != nil {
+		log.Errorln("Start DNS server(TCP) error: %s", err.Error())
+		if requireBoth {
+			return packet.Close()
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	next := &Server{service: service, context: ctx, cancel: cancel}
+	var cleanup error
+	if packet != nil {
+		if err = sockopt.UDPReuseaddr(packet); err != nil {
+			log.Warnln("Failed to Reuse UDP Address: %s", err.Error())
+		}
+		next.udpServer, err = startDNSSocket(&D.Server{Addr: addr, PacketConn: packet, Handler: next.UDPHandler()})
+		if err != nil {
+			cleanup = packet.Close()
+			if requireBoth {
+				cancel()
+				return errors.Join(cleanup, tcp.Close())
+			}
+		}
+	}
+	if tcp != nil {
+		next.tcpServer, err = startDNSSocket(&D.Server{Addr: addr, Listener: tcp, Handler: next.TCPHandler()})
+		if err != nil {
+			cleanup = errors.Join(cleanup, tcp.Close())
+			if requireBoth {
+				return errors.Join(cleanup, next.close())
+			}
+		}
+	}
+	if !next.usable(requireBoth) {
+		return errors.Join(cleanup, next.close())
+	}
+	server, address = next, addr
+	log.Infoln("DNS server listening at %s (UDP: %t, TCP: %t)", addr, server.udpServer.active(), server.tcpServer.active())
+	return cleanup
 }
 
-type dnsEndpoint struct {
-	server       *D.Server
-	owner        *closeOwner
-	tcp          *ownedDNSListener
-	serveDone    chan struct{}
-	serveErr     error
-	started      bool
-	shutdownOnce sync.Once
-	shutdownDone chan struct{}
-	shutdownErr  error
+func ListenerReady(addr string) bool {
+	serverMu.Lock()
+	defer serverMu.Unlock()
+	return addr == address && (addr == "" || server.usable(true))
 }
 
-func (e *dnsEndpoint) activate() error {
+func (s *Server) usable(requireBoth bool) bool {
+	if s == nil {
+		return false
+	}
+	if requireBoth {
+		return s.tcpServer.active() && s.udpServer.active()
+	}
+	return s.tcpServer.active() || s.udpServer.active()
+}
+
+func (s *Server) close() error {
+	s.cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return errors.Join(s.tcpServer.close(ctx), s.udpServer.close(ctx))
+}
+
+type dnsSocket struct {
+	server *D.Server
+	done   chan struct{}
+}
+
+func startDNSSocket(server *D.Server) (*dnsSocket, error) {
+	socket := &dnsSocket{server: server, done: make(chan struct{})}
 	ready := make(chan struct{})
-	e.server.NotifyStartedFunc = func() { close(ready) }
+	settled := make(chan error, 1)
+	server.NotifyStartedFunc = func() { close(ready) }
 	go func() {
-		e.serveErr = e.server.ActivateAndServe()
-		close(e.serveDone)
+		err := server.ActivateAndServe()
+		if err != nil {
+			log.Errorln("DNS server error: %s", err.Error())
+		}
+		close(socket.done)
+		settled <- err
 	}()
 	select {
 	case <-ready:
-		e.started = true
-		return nil
-	case <-e.serveDone:
-		return fmt.Errorf("activate DNS listener: %w", e.serveErr)
+		return socket, nil
+	case err := <-settled:
+		return nil, err
 	}
 }
 
-func (e *dnsEndpoint) stop(ctx context.Context) error {
-	if e == nil {
-		return nil
-	}
-	// Close ourselves: miekg/dns discards socket Close errors. Keep UDP's
-	// concrete *net.UDPConn so its destination-address/OOB behavior survives.
-	closeErr := e.owner.tryClose(true)
-	var connErr error
-	if e.tcp != nil {
-		connErr = e.tcp.closeConnections()
-	}
-	if e.started {
-		e.shutdownOnce.Do(func() {
-			go func() {
-				e.shutdownErr = e.server.Shutdown()
-				close(e.shutdownDone)
-			}()
-		})
-		select {
-		case <-e.shutdownDone:
-		case <-ctx.Done():
-			return errors.Join(closeErr, connErr, ctx.Err())
-		}
+func (s *dnsSocket) active() bool {
+	if s == nil {
+		return false
 	}
 	select {
-	case <-e.serveDone:
-	case <-ctx.Done():
-		return errors.Join(closeErr, connErr, ctx.Err())
+	case <-s.done:
+		return false
+	default:
+		return true
 	}
-	// Accept may have returned just before the listening socket was closed.
-	if e.tcp != nil {
-		connErr = errors.Join(connErr, e.tcp.closeConnections())
-	}
-	return errors.Join(closeErr, connErr, e.shutdownErr)
 }
 
-func newDNSEndpoint(s *D.Server, owner *closeOwner, tcp *ownedDNSListener) *dnsEndpoint {
-	return &dnsEndpoint{server: s, owner: owner, tcp: tcp, serveDone: make(chan struct{}), shutdownDone: make(chan struct{})}
-}
-
-func (s *Server) bind(ctx context.Context, c externalConfig) error {
-	if c.addr == "" || c.service == nil {
+func (s *dnsSocket) close(ctx context.Context) error {
+	if !s.active() {
 		return nil
 	}
-	if c.lc == nil {
-		return errors.New("DNS listen config is missing")
-	}
-	_, port, err := net.SplitHostPort(c.addr)
-	if err != nil {
-		return err
-	}
-	if port == "" || port == "0" {
-		return errors.New("DNS listen port must be nonzero")
-	}
-	p, err := c.lc.ListenPacket(ctx, "udp", c.addr)
-	if err != nil {
-		return fmt.Errorf("bind DNS UDP: %w", err)
-	}
-	if err := sockopt.UDPReuseaddr(p); err != nil {
-		log.Warnln("Failed to Reuse UDP Address: %s", err)
-	}
-	s.udp = newDNSEndpoint(&D.Server{Addr: c.addr, PacketConn: p, Handler: s.UDPHandler()}, &closeOwner{close: p.Close}, nil)
-	// Start each acquired endpoint immediately so all records share the same
-	// cleanup path even if the second protocol cannot bind.
-	if err := s.udp.activate(); err != nil {
-		return err
-	}
-	l, err := c.lc.Listen(ctx, "tcp", c.addr)
-	if err != nil {
-		return fmt.Errorf("bind DNS TCP: %w", err)
-	}
-	owned := &ownedDNSListener{Listener: l, owner: closeOwner{close: l.Close}, conns: make(map[*ownedDNSConn]struct{})}
-	s.tcp = newDNSEndpoint(&D.Server{Addr: c.addr, Listener: owned, Handler: s.TCPHandler()}, &owned.owner, owned)
-	if err := s.tcp.activate(); err != nil {
-		return err
-	}
-	log.Infoln("DNS server listening at: %s (UDP and TCP)", c.addr)
-	return nil
+	return s.server.ShutdownContext(ctx)
 }
-
-func (s *Server) stop(ctx context.Context) error {
-	var errs []error
-	for _, endpoint := range []**dnsEndpoint{&s.tcp, &s.udp} {
-		if *endpoint == nil {
-			continue
-		}
-		if err := (*endpoint).stop(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			*endpoint = nil
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// Start/stop callers should normally supply their own operation deadline.
-const externalCleanupTimeout = 5 * time.Second

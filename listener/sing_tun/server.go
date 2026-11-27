@@ -59,8 +59,6 @@ type Listener struct {
 
 	ruleUpdateCallbackCloser io.Closer
 	ruleUpdateMutex          sync.Mutex
-	ruleUpdatesClosed        bool
-	routeProviders           map[string]P.RuleProvider
 	routeAddressMap          map[string]*netipx.IPSet
 	routeExcludeAddressMap   map[string]*netipx.IPSet
 	routeAddressSet          []*netipx.IPSet
@@ -276,6 +274,12 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		excludeMACAddress = append(excludeMACAddress, addr)
 	}
 
+	switch options.DNSMode {
+	case "", tun.DNSModeDisabled, tun.DNSModeNative, tun.DNSModeHijack:
+	default:
+		return nil, fmt.Errorf("invalid dns-mode: %s", options.DNSMode)
+	}
+
 	var dnsAdds []netip.AddrPort
 
 	for _, d := range options.DNSHijack {
@@ -392,6 +396,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		GSO:                                   options.GSO,
 		Inet4Address:                          options.Inet4Address,
 		Inet6Address:                          options.Inet6Address,
+		DNSMode:                               options.DNSMode,
 		AutoRoute:                             options.AutoRoute,
 		IPRoute2TableIndex:                    tableIndex,
 		IPRoute2RuleIndex:                     ruleIndex,
@@ -456,10 +461,6 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 				return
 			}
 			l.updateRule(rp, false, false)
-			if l.routeProviders == nil {
-				l.routeProviders = make(map[string]P.RuleProvider)
-			}
-			l.routeProviders[routeAddressSet] = rp
 			markMode = true
 		}
 		for _, routeExcludeAddressSet := range options.RouteExcludeAddressSet {
@@ -469,10 +470,6 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 				return
 			}
 			l.updateRule(rp, true, false)
-			if l.routeProviders == nil {
-				l.routeProviders = make(map[string]P.RuleProvider)
-			}
-			l.routeProviders[routeExcludeAddressSet] = rp
 			markMode = true
 		}
 		if markMode {
@@ -553,28 +550,19 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	if options.FileDescriptor != 0 {
 		tunName = fmt.Sprintf("%s(fd=%d)", tunName, options.FileDescriptor)
 	}
-	l.addrStr = fmt.Sprintf("%s(%s,%s), mtu: %d, auto route: %v, auto redir: %v, ip stack: %s",
-		tunName, tunOptions.Inet4Address, tunOptions.Inet6Address, tunMTU, options.AutoRoute, options.AutoRedirect, options.Stack)
+	l.addrStr = fmt.Sprintf("%s(%s,%s), mtu: %d, auto route: %v, auto redir: %v, ip stack: %s, dns mode: %s",
+		tunName, tunOptions.Inet4Address, tunOptions.Inet6Address, tunMTU, options.AutoRoute, options.AutoRedirect, options.Stack, options.DNSMode)
 	return
 }
 
 func (l *Listener) ruleUpdateCallback(ruleProvider P.RuleProvider) {
-	l.ruleUpdateMutex.Lock()
-	defer l.ruleUpdateMutex.Unlock()
-	if l.ruleUpdatesClosed {
-		return
-	}
 	name := ruleProvider.Name()
-	// A same-name provider from a retired configuration is a different owner.
-	if l.routeProviders[name] != ruleProvider {
-		return
-	}
 	if slices.Contains(l.options.RouteAddressSet, name) {
-		l.updateRuleLocked(ruleProvider, false, true)
+		l.updateRule(ruleProvider, false, true)
 		return
 	}
 	if slices.Contains(l.options.RouteExcludeAddressSet, name) {
-		l.updateRuleLocked(ruleProvider, true, true)
+		l.updateRule(ruleProvider, true, true)
 		return
 	}
 }
@@ -586,10 +574,6 @@ type toIpCidr interface {
 func (l *Listener) updateRule(ruleProvider P.RuleProvider, exclude bool, update bool) {
 	l.ruleUpdateMutex.Lock()
 	defer l.ruleUpdateMutex.Unlock()
-	l.updateRuleLocked(ruleProvider, exclude, update)
-}
-
-func (l *Listener) updateRuleLocked(ruleProvider P.RuleProvider, exclude bool, update bool) {
 	name := ruleProvider.Name()
 	switch rp := ruleProvider.Strategy().(type) {
 	case toIpCidr:
@@ -692,11 +676,6 @@ func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []
 
 func (l *Listener) Close() error {
 	l.closed = true
-	// Selected callback snapshots may outlive unregistration. Join the active
-	// update and reject those snapshots before closing the auto-redirect owner.
-	l.ruleUpdateMutex.Lock()
-	l.ruleUpdatesClosed = true
-	l.ruleUpdateMutex.Unlock()
 	resolver.RemoveSystemDnsBlacklist(l.dnsServerIp...)
 	if l.autoRedirectOutputMark != 0 {
 		dialer.DefaultRoutingMark.CompareAndSwap(l.autoRedirectOutputMark, 0)

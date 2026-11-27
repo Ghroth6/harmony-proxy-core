@@ -103,7 +103,6 @@ func NewGostRelay(option GostRelayOption) (*GostRelay, error) {
 		SkipCertVerify:    option.SkipCertVerify,
 		NameCertVerify:    option.NameCertVerify,
 		Fingerprint:       option.Fingerprint,
-		ResourceOwner:     option.ResourceOwner,
 		Certificate:       option.Certificate,
 		PrivateKey:        option.PrivateKey,
 		ClientFingerprint: option.ClientFingerprint,

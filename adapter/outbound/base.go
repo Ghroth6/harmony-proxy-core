@@ -4,8 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/metacubex/mihomo/common/lifecycle"
 	"net"
+	"runtime"
+	"sync"
 	"syscall"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -14,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/component/proxydialer"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 
 	"github.com/gofrs/uuid/v5"
 )
@@ -200,27 +202,15 @@ type BasicOption struct {
 	// The following parameters are used internally, assign value by the structure decoder are disallowed
 	//
 	DialerForAPI C.Dialer `proxy:"-"` // the dialer used for API usage has higher priority than all the above configurations.
-	// PhysicalDialerForAPI replaces only the physical default dialer. A declared
-	// dialer-proxy still uses the upstream proxy dialer and its original tunnel.
-	PhysicalDialerForAPI func([]dialer.Option) C.Dialer `proxy:"-"`
-	ProxyLookupForAPI    proxydialer.ProxyLookup        `proxy:"-"`
-	ResourceOwner        *lifecycle.Group               `proxy:"-"`
-	DNSServiceForAPI     func() resolver.Service        `proxy:"-"`
-	TunnelForAPI         C.Tunnel                       `proxy:"-"`
-	ProviderName         string                         `proxy:"-"`
+	TunnelForAPI C.Tunnel `proxy:"-"`
+	ProviderName string   `proxy:"-"`
 }
 
 func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
 	cDialer := b.DialerForAPI
 	if cDialer == nil {
 		if b.DialerProxy != "" {
-			if b.ProxyLookupForAPI != nil {
-				cDialer = proxydialer.NewByNameWithLookup(b.DialerProxy, b.ProxyLookupForAPI)
-			} else {
-				cDialer = proxydialer.NewByName(b.DialerProxy, b.NewTunnel())
-			}
-		} else if b.PhysicalDialerForAPI != nil {
-			cDialer = b.PhysicalDialerForAPI(opts)
+			cDialer = proxydialer.NewByName(b.DialerProxy, b.NewTunnel())
 		} else {
 			cDialer = dialer.NewDialer(opts...)
 		}
@@ -237,10 +227,7 @@ type conn struct {
 	chain       C.Chain
 	pdChain     C.Chain
 	adapterAddr string
-	egressType  C.AdapterType
 }
-
-func (c *conn) EgressType() C.AdapterType { return c.egressType }
 
 func (c *conn) RemoteDestination() string {
 	if remoteAddr := c.RemoteAddr(); remoteAddr != nil {
@@ -303,7 +290,7 @@ func NewConn(c net.Conn, a C.ProxyAdapter) C.Conn {
 	default:
 		c = N.NewDeadlineConn(c) // most conn from outbound can't handle readDeadline correctly
 	}
-	cc := &conn{ExtendedConn: N.NewExtendedConn(c), adapterAddr: a.Addr(), egressType: a.Type()}
+	cc := &conn{N.NewExtendedConn(c), nil, nil, a.Addr()}
 	cc.AppendToChains(a)
 	return cc
 }
@@ -316,10 +303,7 @@ type packetConn struct {
 	connID      string
 	adapterAddr string
 	resolveUDP  func(ctx context.Context, metadata *C.Metadata) error
-	egressType  C.AdapterType
 }
-
-func (c *packetConn) EgressType() C.AdapterType { return c.egressType }
 
 func (c *packetConn) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
 	return c.resolveUDP(ctx, metadata)
@@ -377,14 +361,57 @@ func NewPacketConn(pc net.PacketConn, a ProxyAdapter) C.PacketConn {
 	default:
 		epc = N.NewDeadlineEnhancePacketConn(epc) // most conn from outbound can't handle readDeadline correctly
 	}
-	cpc := &packetConn{
-		EnhancePacketConn: epc, adapterName: a.Name(), connID: utils.NewUUIDV4().String(),
-		adapterAddr: a.Addr(), resolveUDP: a.ResolveUDP, egressType: a.Type(),
-	}
+	cpc := &packetConn{epc, nil, nil, a.Name(), utils.NewUUIDV4().String(), a.Addr(), a.ResolveUDP}
 	cpc.AppendToChains(a)
 	return cpc
 }
 
 type AddRef interface {
 	AddRef(ref any)
+}
+
+type autoCloseProxyAdapter struct {
+	ProxyAdapter
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (p *autoCloseProxyAdapter) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	c, err := p.ProxyAdapter.DialContext(ctx, metadata)
+	if err != nil {
+		return nil, err
+	}
+	if c, ok := c.(AddRef); ok {
+		c.AddRef(p)
+	}
+	return c, nil
+}
+
+func (p *autoCloseProxyAdapter) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
+	pc, err := p.ProxyAdapter.ListenPacketContext(ctx, metadata)
+	if err != nil {
+		return nil, err
+	}
+	if pc, ok := pc.(AddRef); ok {
+		pc.AddRef(p)
+	}
+	return pc, nil
+}
+
+func (p *autoCloseProxyAdapter) Close() error {
+	p.closeOnce.Do(func() {
+		log.Debugln("Closing outdated proxy [%s]", p.Name())
+		runtime.SetFinalizer(p, nil)
+		p.closeErr = p.ProxyAdapter.Close()
+	})
+	return p.closeErr
+}
+
+func NewAutoCloseProxyAdapter(adapter ProxyAdapter) ProxyAdapter {
+	proxy := &autoCloseProxyAdapter{
+		ProxyAdapter: adapter,
+	}
+	// auto close ProxyAdapter
+	runtime.SetFinalizer(proxy, (*autoCloseProxyAdapter).Close)
+	return proxy
 }

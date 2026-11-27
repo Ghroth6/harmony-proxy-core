@@ -84,6 +84,15 @@ func Generation() (uint64, bool) {
 	return 0, required
 }
 
+// DNS returns the underlying DNS observation without copying routes and
+// interfaces for every resolver query.
+func DNS() (generation uint64, online bool, endpoints []string, managed bool) {
+	if snapshot := current.value.Load(); snapshot != nil {
+		return snapshot.Generation, snapshot.Online, append([]string(nil), snapshot.DNS...), true
+	}
+	return 0, false, nil, required
+}
+
 func clone(snapshot Snapshot) Snapshot {
 	snapshot.DNS = append([]string(nil), snapshot.DNS...)
 	snapshot.Interfaces = append([]Interface(nil), snapshot.Interfaces...)

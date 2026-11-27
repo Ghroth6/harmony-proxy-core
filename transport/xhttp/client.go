@@ -14,7 +14,6 @@ import (
 
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/httputils"
-	"github.com/metacubex/mihomo/component/forwarding"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptrace"
@@ -171,8 +170,6 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 				MaxIdleTimeout:     ConnIdleTimeout,
 			},
 			Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
-				ctx, release := forwarding.SharedDialContext(ctx)
-				defer release()
 				return dialQUIC(ctx, cfg)
 			},
 		}

@@ -164,12 +164,7 @@ func (p *path) ASN() string {
 }
 
 func (p *path) BundleMRS() string {
-	return BundleMRSIn(p.homeDir)
-}
-
-// BundleMRSIn preserves the official case-insensitive lookup in a captured root.
-func BundleMRSIn(root string) string {
-	files, err := os.ReadDir(root)
+	files, err := os.ReadDir(p.homeDir)
 	if err != nil {
 		return ""
 	}
@@ -180,11 +175,11 @@ func BundleMRSIn(root string) string {
 		} else {
 			if strings.EqualFold(fi.Name(), "BundleMRS.7z") {
 				BundleMRSName = fi.Name()
-				return P.Join(root, fi.Name())
+				return P.Join(p.homeDir, fi.Name())
 			}
 		}
 	}
-	return P.Join(root, BundleMRSName)
+	return P.Join(p.homeDir, BundleMRSName)
 }
 
 func (p *path) OldCache() string {

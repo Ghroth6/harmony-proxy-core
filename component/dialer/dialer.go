@@ -38,11 +38,6 @@ func GetTcpConcurrent() bool {
 }
 
 func DialContext(ctx context.Context, network, address string, options ...Option) (net.Conn, error) {
-	ctx, finish, _, err := acquireNetwork(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer finish()
 	opt := applyOptions(options...)
 
 	if opt.network == 4 || opt.network == 6 {
@@ -82,37 +77,25 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 }
 
 func ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort, options ...Option) (net.PacketConn, error) {
-	ctx, finish, lifecycle, err := acquireNetwork(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer finish()
 	opt := applyOptions(options...)
 
-	lc, address, err := listenConfig(ctx, network, address, rAddrPort, opt)
+	lc, address, err := listenConfig(network, address, rAddrPort, opt)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := lc.ListenPacket(ctx, network, address)
-	if err != nil {
-		return nil, err
-	}
-	if lifecycle != nil {
-		return lifecycle.OwnPacketConn(ctx, conn)
-	}
-	return conn, nil
+	return lc.ListenPacket(ctx, network, address)
 }
 
 // Listen creates a TCP listener with the same socket policy as ListenPacket.
 func Listen(ctx context.Context, network, address string, options ...Option) (net.Listener, error) {
-	lc, address, err := listenConfig(ctx, network, address, netip.AddrPort{}, applyOptions(options...))
+	lc, address, err := listenConfig(network, address, netip.AddrPort{}, applyOptions(options...))
 	if err != nil {
 		return nil, err
 	}
 	return lc.Listen(ctx, network, address)
 }
 
-func listenConfig(ctx context.Context, network, address string, rAddrPort netip.AddrPort, opt option) (*net.ListenConfig, string, error) {
+func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option) (*net.ListenConfig, string, error) {
 	lc := &net.ListenConfig{}
 	if opt.addrReuse {
 		addrReuseToListenConfig(lc)
@@ -151,58 +134,28 @@ func listenConfig(ctx context.Context, network, address string, rAddrPort netip.
 		}
 	}
 
-	if policy := outboundSocketPolicy.Load(); policy != nil && policy.Required(ctx) {
-		// ListenConfig has no ControlContext. Retain the original immutable
-		// marked context explicitly; the generic listener helper uses Background.
-		addControlToListenConfig(lc, func(_ context.Context, network, address string, raw syscall.RawConn) error {
-			return policy.Control(ctx, network, address, raw)
-		})
-	}
 	return lc, address, nil
 }
 
-func dialContext(ctx context.Context, network string, destination netip.Addr, port string, opt option) (conn net.Conn, err error) {
-	ctx, finish, lifecycle, err := acquireNetwork(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer finish()
-	_, packetTransport := opt.netDialer.(packetNetDialer)
-	defer func() {
-		if !packetTransport && lifecycle != nil && err == nil && conn != nil {
-			conn, err = lifecycle.OwnConn(ctx, conn)
-		}
-	}()
+func dialContext(ctx context.Context, network string, destination netip.Addr, port string, opt option) (net.Conn, error) {
 	var address string
 	destination, port = resolver.LookupIP4P(destination, port)
 	address = net.JoinHostPort(destination.String(), port)
 
 	netDialer := opt.netDialer
-	policy := outboundSocketPolicy.Load()
-	protected := policy != nil && policy.Required(ctx)
 	switch netDialer.(type) {
 	case nil:
 		netDialer = &net.Dialer{}
-	case packetNetDialer:
-		// Its PacketDialer owns and protects the physical socket. Do not wrap
-		// the composite protocol result as a second physical connection.
-		return netDialer.DialContext(ctx, network, address)
 	case *net.Dialer:
 		_netDialer := *netDialer.(*net.Dialer)
 		netDialer = &_netDialer // make a copy
 	default:
-		if protected {
-			return nil, ErrUnsupportedSocketPolicyDialer
-		}
 		return netDialer.DialContext(ctx, network, address)
 	}
 
 	dialer := netDialer.(*net.Dialer)
 	keepalive.SetNetDialer(dialer)
 	mptcp.SetNetDialer(dialer, opt.mpTcp)
-	if protected {
-		addControlToDialer(dialer, policy.Control)
-	}
 
 	if DefaultSocketHook != nil { // ignore interfaceName, routingMark and tfo when DefaultSocketHook not null (in CMFA)
 		socketHookToToDialer(dialer)
@@ -235,8 +188,7 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 		}
 	}
 
-	conn, err = dialer.DialContext(ctx, network, address)
-	return conn, err
+	return dialer.DialContext(ctx, network, address)
 }
 
 func ICMPControl(destination netip.Addr) func(network, address string, conn syscall.RawConn) error {
@@ -287,55 +239,42 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 
 	results := make(chan dialResult)
 	returned := make(chan struct{})
-	var returnedOnce sync.Once
-	stopResults := func() { returnedOnce.Do(func() { close(returned) }) }
-	defer stopResults()
+	defer close(returned)
 
 	var wg sync.WaitGroup
 
-	racer := func(ctx context.Context, finish func(), ips []netip.Addr, isPrimary bool) {
+	racer := func(ips []netip.Addr, isPrimary bool) {
 		defer wg.Done()
-		defer finish()
 		result := dialResult{isPrimary: isPrimary}
 		defer func() {
 			select {
 			case results <- result:
 			case <-returned:
 				if result.Conn != nil && result.error == nil {
-					closeWorkerConn(ctx, result.Conn)
+					_ = result.Conn.Close()
 				}
 			}
 		}()
 		result.Conn, result.error = dialFn(ctx, network, ips, port, opt)
 	}
 
-	var admissionErrors []error
-	launch := func(ips []netip.Addr, primary bool) {
-		workerCtx, finish, err := acquireWorker(ctx)
-		if err != nil {
-			admissionErrors = append(admissionErrors, err)
-			return
-		}
+	if len(ipv4s) != 0 {
 		wg.Add(1)
-		go racer(workerCtx, finish, ips, primary)
+		go racer(ipv4s, preferIPVersion != 6)
 	}
-	launch(ipv4s, preferIPVersion != 6)
-	launch(ipv6s, preferIPVersion != 4)
 
-	_, finishDrain, admissionErr := acquireWorker(ctx)
-	if admissionErr != nil {
-		stopResults()
-		wg.Wait() // the admitted parent joins every actual child before return.
-		return nil, admissionErr
+	if len(ipv6s) != 0 {
+		wg.Add(1)
+		go racer(ipv6s, preferIPVersion != 4)
 	}
+
 	go func() {
-		defer finishDrain()
 		wg.Wait()
 		close(results)
 	}()
 
 	var fallback dialResult
-	errs := admissionErrors
+	var errs []error
 
 loop:
 	for {
@@ -351,15 +290,9 @@ loop:
 			if res.error == nil {
 				if res.isPrimary {
 					if fallback.error == nil && fallback.Conn != nil {
-						_, finish, admissionErr := acquireWorker(ctx)
-						if admissionErr != nil {
-							// Cancellation denies a new asynchronous owner. This
-							// admitted parent must finish the real close itself.
-							closeWorkerConn(ctx, fallback.Conn)
-						} else {
-							conn := fallback.Conn
-							go func() { defer finish(); closeWorkerConn(ctx, conn) }()
-						}
+						go func() { // close fallback connection in new goroutine to avoid blocking
+							_ = fallback.Conn.Close()
+						}()
 					}
 					return res.Conn, nil
 				}
@@ -390,33 +323,25 @@ func parallelDialContext(ctx context.Context, network string, ips []netip.Addr, 
 	results := make(chan dialResult)
 	returned := make(chan struct{})
 	defer close(returned)
-	racer := func(ctx context.Context, finish func(), ip netip.Addr) {
-		defer finish()
+	racer := func(ctx context.Context, ip netip.Addr) {
 		result := dialResult{isPrimary: true, ip: ip}
 		defer func() {
 			select {
 			case results <- result:
 			case <-returned:
 				if result.Conn != nil && result.error == nil {
-					closeWorkerConn(ctx, result.Conn)
+					_ = result.Conn.Close()
 				}
 			}
 		}()
 		result.Conn, result.error = dialContext(ctx, network, ip, port, opt)
 	}
 
-	var errs []error
-	admitted := 0
 	for _, ip := range ips {
-		workerCtx, finish, err := acquireWorker(ctx)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		admitted++
-		go racer(workerCtx, finish, ip)
+		go racer(ctx, ip)
 	}
-	for i := 0; i < admitted; i++ {
+	var errs []error
+	for i := 0; i < len(ips); i++ {
 		res := <-results
 		if res.error == nil {
 			return res.Conn, nil

@@ -10,10 +10,8 @@ import (
 	"github.com/metacubex/mihomo/common/sockopt"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
-	"github.com/metacubex/mihomo/component/forwarding"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
-	"github.com/metacubex/mihomo/listener/internal/lifecycle"
 	"github.com/metacubex/mihomo/listener/sing"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
@@ -23,7 +21,6 @@ import (
 )
 
 type Listener struct {
-	cert         *lifecycle.Certificate
 	closed       bool
 	config       LC.TrustTunnelServer
 	listeners    []net.Listener
@@ -33,8 +30,6 @@ type Listener struct {
 }
 
 func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
-	lc = forwarding.WrapListenConfig(lc)
-	var sl *Listener
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-TRUSTTUNNEL"),
@@ -42,12 +37,9 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 		}
 	}
 
-	certificate := &lifecycle.Certificate{}
-	defer lifecycle.Rollback(certificate, &err)
-
 	tlsConfig := &tls.Config{Time: ntp.Now}
 	if config.Certificate != "" && config.PrivateKey != "" {
-		certLoader, err := certificate.Load(config.Certificate, config.PrivateKey)
+		certLoader, err := ca.NewTLSKeyPairLoader(config.Certificate, config.PrivateKey)
 		if err != nil {
 			return nil, err
 		}
@@ -76,8 +68,7 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 		tlsConfig.ClientCAs = pool
 	}
 
-	sl = &Listener{
-		cert:      certificate,
+	sl := &Listener{
 		config:    config,
 		tlsConfig: tlsConfig,
 	}
@@ -95,6 +86,11 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 		return nil, errors.New("disallow using TrustTunnel without certificates config")
 	}
 
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, sl.Close())
+		}
+	}()
 	if len(config.Network) == 0 {
 		config.Network = []string{"tcp"}
 	}
@@ -119,14 +115,14 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 		if listenTCP {
 			tcpListener, err = lc.Listen(context.Background(), "tcp", addr)
 			if err != nil {
-				return nil, errors.Join(err, lifecycle.Close(sl))
+				return nil, err
 			}
 			sl.listeners = append(sl.listeners, tcpListener)
 		}
 		if listenUDP {
 			udpConn, err = lc.ListenPacket(context.Background(), "udp", addr)
 			if err != nil {
-				return nil, errors.Join(err, lifecycle.Close(sl))
+				return nil, err
 			}
 
 			if err := sockopt.UDPReuseaddr(udpConn); err != nil {
@@ -144,13 +140,12 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 			QUICCwnd:              config.CWND,
 			QUICBBRProfile:        config.BBRProfile,
 		})
-		service.UpdateUsers(config.Users)
 		sl.services = append(sl.services, service)
+		service.UpdateUsers(config.Users)
 		err = service.Start(tcpListener, udpConn, tlsConfig)
 		if err != nil {
-			return nil, errors.Join(err, lifecycle.Close(sl))
+			return nil, err
 		}
-
 	}
 
 	return sl, nil
@@ -158,15 +153,21 @@ func New(config LC.TrustTunnelServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 
 func (l *Listener) Close() error {
 	l.closed = true
-	errs := []error{l.cert.Close()}
-	var err error
-	l.services, err = lifecycle.CloseAll(l.services)
-	errs = append(errs, err)
-	l.listeners, err = lifecycle.CloseAll(l.listeners)
-	errs = append(errs, err)
-	l.udpListeners, err = lifecycle.CloseAll(l.udpListeners)
-	errs = append(errs, err)
-	return errors.Join(errs...)
+	var retErr error
+	for _, lis := range l.services {
+		retErr = errors.Join(retErr, lis.Close())
+	}
+	for _, lis := range l.listeners {
+		if err := lis.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			retErr = errors.Join(retErr, err)
+		}
+	}
+	for _, lis := range l.udpListeners {
+		if err := lis.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			retErr = errors.Join(retErr, err)
+		}
+	}
+	return retErr
 }
 
 func (l *Listener) Config() string {

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/component/easytier"
@@ -30,6 +31,8 @@ const (
 	easyTierDNSTTL          = 60
 	easyTierMinBackoff      = time.Second
 	easyTierMaxBackoff      = 30 * time.Second
+
+	easyTierInitialDialTimeout = 20 * time.Second
 )
 
 var errEasyTierClosed = errors.New("easytier outbound closed")
@@ -51,6 +54,8 @@ type EasyTier struct {
 	host       *corehost.Host
 	instance   *corehost.Instance
 	unregister func()
+
+	streamReady bool
 }
 
 type EasyTierOption struct {
@@ -63,6 +68,8 @@ type EasyTierOption struct {
 	DHCP                bool     `proxy:"dhcp,omitempty"`
 	Peers               []string `proxy:"peers,omitempty"`
 	Listeners           []string `proxy:"listeners,omitempty"`
+	STUNServers         []string `proxy:"stun-servers,omitempty"`
+	STUNServersV6       []string `proxy:"stun-servers-v6,omitempty"`
 	NoListener          *bool    `proxy:"no-listener,omitempty"`
 	MappedListeners     []string `proxy:"mapped-listeners,omitempty"`
 	ExitNodes           []string `proxy:"exit-nodes,omitempty"`
@@ -101,6 +108,8 @@ func (o EasyTierOption) structuredConfig() easytier.Config {
 		DHCP:                o.DHCP,
 		Peers:               o.Peers,
 		Listeners:           o.Listeners,
+		STUNServers:         o.STUNServers,
+		STUNServersV6:       o.STUNServersV6,
 		NoListener:          o.NoListener,
 		MappedListeners:     o.MappedListeners,
 		ExitNodes:           o.ExitNodes,
@@ -165,23 +174,7 @@ func NewEasyTier(option EasyTierOption) (*EasyTier, error) {
 		cancel:     cancel,
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
-	register := func() error {
-		outbound.unregister = dns.RegisterEasyTierDnsClient(option.Name, easyTierDNSTransport{easytier: outbound})
-		return nil
-	}
-	if option.ResourceOwner != nil {
-		if err := option.ResourceOwner.Add(register, func() error {
-			if outbound.unregister != nil {
-				outbound.unregister()
-			}
-			return nil
-		}); err != nil {
-			_ = outbound.Close()
-			return nil, err
-		}
-	} else {
-		_ = register()
-	}
+	outbound.unregister = dns.RegisterEasyTierDnsClient(option.Name, easyTierDNSTransport{easytier: outbound})
 	return outbound, nil
 }
 
@@ -463,12 +456,35 @@ func (e *EasyTier) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.C
 	}
 	address := net.JoinHostPort(ip.String(), fmt.Sprintf("%d", metadata.DstPort))
 	conn, err := instance.Dial(ctx, "tcp4", address)
+	if errors.Is(err, syscall.ENETUNREACH) && e.ProxyInfo().InitialDialTimeout > 0 {
+		// StateRunning means the WASM guest started. An overlay route may only
+		// appear after its first physical handshake and route advertisement.
+		join, cancel := context.WithTimeout(ctx, easyTierInitialDialTimeout)
+		defer cancel()
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for errors.Is(err, syscall.ENETUNREACH) {
+			select {
+			case <-join.Done():
+				return nil, join.Err()
+			case <-e.ctx.Done():
+				return nil, errEasyTierClosed
+			case <-ticker.C:
+				conn, err = instance.Dial(join, "tcp4", address)
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 	if conn == nil {
 		return nil, errors.New("conn is nil")
 	}
+	e.mu.Lock()
+	if e.instance == instance {
+		e.streamReady = true
+	}
+	e.mu.Unlock()
 	return NewConn(conn, e), nil
 }
 
@@ -511,6 +527,12 @@ func (e *EasyTier) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
 func (e *EasyTier) ProxyInfo() C.ProxyInfo {
 	info := e.Base.ProxyInfo()
 	info.DialerProxy = e.option.DialerProxy
+	e.mu.Lock()
+	if !e.streamReady {
+		// The first stream starts the guest and joins its peer network.
+		info.InitialDialTimeout = easyTierInitialDialTimeout
+	}
+	e.mu.Unlock()
 	return info
 }
 
@@ -540,6 +562,7 @@ func (e *EasyTier) shutdown() error {
 	instance := e.instance
 	host := e.host
 	e.instance = nil
+	e.streamReady = false
 	e.host = nil
 	e.mu.Unlock()
 	var err error

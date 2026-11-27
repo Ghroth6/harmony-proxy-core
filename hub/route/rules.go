@@ -3,6 +3,7 @@ package route
 import (
 	"time"
 
+	"github.com/metacubex/mihomo/component/localtime"
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel"
 
@@ -54,9 +55,9 @@ func getRules(w http.ResponseWriter, r *http.Request) {
 			r.Extra = &RuleExtra{
 				Disabled:  ruleWrapper.IsDisabled(),
 				HitCount:  ruleWrapper.HitCount(),
-				HitAt:     ruleWrapper.HitAt(),
+				HitAt:     localtime.At(ruleWrapper.HitAt()),
 				MissCount: ruleWrapper.MissCount(),
-				MissAt:    ruleWrapper.MissAt(),
+				MissAt:    localtime.At(ruleWrapper.MissAt()),
 			}
 			rule = ruleWrapper.Unwrap() // unwrap RuleWrapper
 		}

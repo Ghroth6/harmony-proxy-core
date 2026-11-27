@@ -17,6 +17,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
+	"github.com/metacubex/mihomo/component/localtime"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
@@ -376,6 +377,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		defer wsConn.Close()
 	}
 
 	if wsConn == nil {
@@ -389,6 +391,9 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 	buf := &bytes.Buffer{}
 	var err error
 	for range tick.C {
+		if r.Context().Err() != nil {
+			return
+		}
 		buf.Reset()
 		up, down := t.Now()
 		upTotal, downTotal := t.Total()
@@ -422,6 +427,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		defer wsConn.Close()
 	}
 
 	if wsConn == nil {
@@ -436,6 +442,9 @@ func memory(w http.ResponseWriter, r *http.Request) {
 	var err error
 	first := true
 	for range tick.C {
+		if r.Context().Err() != nil {
+			return
+		}
 		buf.Reset()
 
 		inuse := t.Memory()
@@ -505,6 +514,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		defer wsConn.Close()
 	}
 
 	if wsConn == nil {
@@ -527,7 +537,17 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 		close(ch)
 	}()
 
-	for logM := range ch {
+	for {
+		var logM log.Event
+		select {
+		case <-r.Context().Done():
+			return
+		case event, ok := <-ch:
+			if !ok {
+				return
+			}
+			logM = event
+		}
 		if logM.LogLevel < level {
 			continue
 		}
@@ -546,7 +566,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 				newLevel = "warn"
 			}
 			if err := json.NewEncoder(buf).Encode(LogStructured{
-				Time:    time.Now().Format(time.TimeOnly),
+				Time:    localtime.At(time.Now()).Format(time.TimeOnly),
 				Level:   newLevel,
 				Message: logM.Payload,
 				Fields:  []LogStructuredField{},

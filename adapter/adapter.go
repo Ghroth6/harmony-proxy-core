@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -16,7 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/ca"
-	"github.com/metacubex/mihomo/component/forwarding"
+	"github.com/metacubex/mihomo/component/localtime"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
@@ -36,117 +35,9 @@ type internalProxyState struct {
 
 type Proxy struct {
 	C.ProxyAdapter
-	historyMu  sync.RWMutex
-	alive      atomic.Bool
-	history    *queue.Queue[C.DelayHistory]
-	extra      xsync.Map[string, *internalProxyState]
-	testMu     sync.Mutex
-	testCtx    context.Context
-	testCancel context.CancelFunc
-	testClosed bool
-	testActive int
-	testDone   chan struct{}
-}
-
-// CancelURLTests retires measurements on this proxy object without changing its
-// shared transport. A configuration owner cancels all retired objects first,
-// then waits for their measurements before closing transports.
-func (p *Proxy) CancelURLTests() {
-	p.testMu.Lock()
-	defer p.testMu.Unlock()
-	p.initURLTestsLocked()
-	if !p.testClosed {
-		p.testClosed = true
-		p.testCancel()
-		if p.testActive == 0 {
-			close(p.testDone)
-		}
-	}
-}
-
-func (p *Proxy) WaitURLTests(ctx context.Context) error {
-	p.testMu.Lock()
-	p.initURLTestsLocked()
-	done := p.testDone
-	p.testMu.Unlock()
-	select {
-	case <-done:
-		return nil
-	default:
-	}
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (p *Proxy) initURLTestsLocked() {
-	if p.testCtx == nil {
-		p.testCtx, p.testCancel = context.WithCancel(context.Background())
-		p.testDone = make(chan struct{})
-	}
-}
-
-func (p *Proxy) beginURLTest(parent context.Context) (context.Context, func(), error) {
-	p.testMu.Lock()
-	defer p.testMu.Unlock()
-	p.initURLTestsLocked()
-	if p.testClosed {
-		return nil, nil, context.Canceled
-	}
-	ctx, cancel := context.WithCancel(parent)
-	stop := context.AfterFunc(p.testCtx, cancel)
-	p.testActive++
-	return ctx, func() {
-		stop()
-		cancel()
-		p.testMu.Lock()
-		defer p.testMu.Unlock()
-		p.testActive--
-		if p.testClosed && p.testActive == 0 {
-			close(p.testDone)
-		}
-	}, nil
-}
-
-func (p *Proxy) commitURLTest(ctx context.Context, action func()) bool {
-	accepted := false
-	err := forwarding.CommitManagementNetwork(ctx, func() error {
-		// Network publication is the outer guard, matching provider refresh
-		// which can cancel this proxy's measurements while holding that guard.
-		p.testMu.Lock()
-		defer p.testMu.Unlock()
-		if p.testClosed {
-			return nil
-		}
-		if guard, ok := ctx.Value(urlTestCommitGuardKey{}).(func(func()) bool); ok {
-			accepted = guard(action)
-		} else {
-			action()
-			accepted = true
-		}
-		return nil
-	})
-	return err == nil && accepted
-}
-
-type urlTestCommitGuardKey struct{}
-
-// WithURLTestCommitGuard binds result publication to a configuration owner. The
-// guard must execute action synchronously when publication is still allowed.
-// Actions only update local state; event callbacks run outside the guard and
-// remain part of the URLTest call, so the owner's wait also joins them.
-func WithURLTestCommitGuard(ctx context.Context, guard func(action func()) bool) context.Context {
-	if previous, ok := ctx.Value(urlTestCommitGuardKey{}).(func(func()) bool); ok {
-		next := guard
-		guard = func(action func()) bool {
-			accepted := false
-			return previous(func() { accepted = next(action) }) && accepted
-		}
-	}
-	return context.WithValue(ctx, urlTestCommitGuardKey{}, guard)
+	alive   atomic.Bool
+	history *queue.Queue[C.DelayHistory]
+	extra   xsync.Map[string, *internalProxyState]
 }
 
 // Adapter implements C.Proxy
@@ -177,8 +68,6 @@ func (p *Proxy) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 // DelayHistory implements C.Proxy
 func (p *Proxy) DelayHistory() []C.DelayHistory {
-	p.historyMu.RLock()
-	defer p.historyMu.RUnlock()
 	queueM := p.history.Copy()
 	histories := []C.DelayHistory{}
 	for _, item := range queueM {
@@ -189,8 +78,6 @@ func (p *Proxy) DelayHistory() []C.DelayHistory {
 
 // DelayHistoryForTestUrl implements C.Proxy
 func (p *Proxy) DelayHistoryForTestUrl(url string) []C.DelayHistory {
-	p.historyMu.RLock()
-	defer p.historyMu.RUnlock()
 	var queueM []C.DelayHistory
 
 	if state, ok := p.extra.Load(url); ok {
@@ -206,8 +93,6 @@ func (p *Proxy) DelayHistoryForTestUrl(url string) []C.DelayHistory {
 // ExtraDelayHistories return all delay histories for each test URL
 // implements C.Proxy
 func (p *Proxy) ExtraDelayHistories() map[string]C.ProxyState {
-	p.historyMu.RLock()
-	defer p.historyMu.RUnlock()
 	histories := map[string]C.ProxyState{}
 
 	p.extra.Range(func(k string, v *internalProxyState) bool {
@@ -233,8 +118,6 @@ func (p *Proxy) ExtraDelayHistories() map[string]C.ProxyState {
 // LastDelayForTestUrl return last history record of the specified URL. if proxy is not alive, return the max value of uint16.
 // implements C.Proxy
 func (p *Proxy) LastDelayForTestUrl(url string) (delay uint16) {
-	p.historyMu.RLock()
-	defer p.historyMu.RUnlock()
 	var maxDelay uint16 = 0xffff
 
 	alive := false
@@ -283,68 +166,53 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 // URLTest get the delay for the specified URL
 // implements C.Proxy
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
-	ctx, finishNetwork, err := forwarding.AcquireManagementNetwork(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer finishNetwork()
-	ctx, finish, err := p.beginURLTest(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer finish()
-	var satisfied bool
-	var statusCode int
+	result, err := p.URLTestWithResult(ctx, url, expectedStatus)
+	return result.Delay, err
+}
 
+type URLTestResult struct {
+	Delay      uint16
+	HTTPStatus int
+	Accepted   bool
+}
+
+// URLTestWithResult reports the same upstream operation's HTTP result. A
+// deliberately cancelled probe leaves the previous observations in place.
+func (p *Proxy) URLTestWithResult(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (result URLTestResult, err error) {
 	defer func() {
-		// Cancellation retires a request; a deadline remains an actual failed
-		// measurement and must still make the node unhealthy.
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
-		var event URLTestEvent
-		commit := func() {
-			p.historyMu.Lock()
-			alive := err == nil
-			record := C.DelayHistory{Time: time.Now()}
-			if alive {
-				record.Delay = t
-			}
-
-			p.alive.Store(alive)
-			p.history.Put(record)
-			if p.history.Len() > defaultHistoriesNum {
-				p.history.Pop()
-			}
-
-			state, _ := p.extra.LoadOrStoreFn(url, func() *internalProxyState {
-				return &internalProxyState{
-					history: queue.New[C.DelayHistory](defaultHistoriesNum),
-					alive:   atomic.NewBool(true),
-				}
-			})
-
-			if !satisfied {
-				record.Delay = 0
-				alive = false
-			}
-
-			state.alive.Store(alive)
-			state.history.Put(record)
-			if state.history.Len() > defaultHistoriesNum {
-				state.history.Pop()
-			}
-			p.historyMu.Unlock()
-			event = URLTestEvent{
-				Proxy: p, URL: url, Name: p.Name(), ProviderName: p.ProxyInfo().ProviderName,
-				Time: record.Time, Delay: record.Delay, StatusCode: statusCode,
-				Succeeded: alive, Err: err,
-			}
+		alive := err == nil
+		record := C.DelayHistory{Time: localtime.At(time.Now())}
+		if alive {
+			record.Delay = result.Delay
 		}
-		if !p.commitURLTest(ctx, commit) {
-			return
+
+		p.alive.Store(alive)
+		p.history.Put(record)
+		if p.history.Len() > defaultHistoriesNum {
+			p.history.Pop()
 		}
-		urlTests.Emit(event)
+
+		state, _ := p.extra.LoadOrStoreFn(url, func() *internalProxyState {
+			return &internalProxyState{
+				history: queue.New[C.DelayHistory](defaultHistoriesNum),
+				alive:   atomic.NewBool(true),
+			}
+		})
+
+		if !result.Accepted {
+			record.Delay = 0
+			alive = false
+		}
+
+		state.alive.Store(alive)
+		state.history.Put(record)
+		if state.history.Len() > defaultHistoriesNum {
+			state.history.Pop()
+		}
+
 	}()
 
 	unifiedDelay := UnifiedDelay.Load()
@@ -356,10 +224,6 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 
 	start := time.Now()
 	instance, err := p.DialContext(ctx, &addr)
-	if err != nil {
-		return
-	}
-	instance, err = forwarding.OwnTCP(ctx, instance)
 	if err != nil {
 		return
 	}
@@ -425,11 +289,14 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		}
 	}
 
-	if resp != nil {
-		statusCode = resp.StatusCode
+	result.HTTPStatus = resp.StatusCode
+	result.Accepted = expectedStatus.Check(uint16(resp.StatusCode))
+	result.Delay = uint16(time.Since(start) / time.Millisecond)
+	if result.Delay == 0 {
+		// a zero delay means a failed test to callers, so report a test
+		// that completed in under a millisecond as 1 ms
+		result.Delay = 1
 	}
-	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
-	t = uint16(time.Since(start) / time.Millisecond)
 	return
 }
 

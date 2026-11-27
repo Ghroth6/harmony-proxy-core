@@ -26,7 +26,8 @@ type Client interface {
 	OpenStreams() int64
 	LastVisited() time.Time
 	SetLastVisited(last time.Time)
-	Close() error
+	Close()
+	Shutdown()
 }
 
 type ServerHandler interface {

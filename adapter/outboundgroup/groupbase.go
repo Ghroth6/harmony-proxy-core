@@ -120,6 +120,15 @@ func (gb *GroupBase) Touch() {
 }
 
 func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
+	proxies := gb.ListedProxies(touch)
+	if len(proxies) == 0 {
+		return []C.Proxy{gb.EmptyFallback()}
+	}
+	return proxies
+}
+
+// ListedProxies returns the members, before the empty-list fallback used for routing.
+func (gb *GroupBase) ListedProxies(touch bool) []C.Proxy {
 	providerVersions := make([]uint32, len(gb.providers))
 	for i, pd := range gb.providers {
 		if touch { // touch first
@@ -224,7 +233,7 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	}
 
 	if len(proxies) == 0 {
-		return []C.Proxy{gb.EmptyFallback()}
+		return nil
 	}
 
 	// only cache when proxies not empty
@@ -271,15 +280,7 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 		return
 	}
 
-	ctx, finish, admissionErr := gb.healthWorker()
-	if admissionErr != nil {
-		return
-	}
 	go func() {
-		defer finish()
-		if ctx.Err() != nil {
-			return
-		}
 		if strings.Contains(err.Error(), "connection refused") {
 			fn()
 			return
@@ -305,17 +306,6 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 			}
 		}
 	}()
-}
-
-func (gb *GroupBase) healthWorker() (context.Context, func(), error) {
-	for _, provider := range gb.providers {
-		if owner, ok := provider.(interface {
-			AcquireHealthCheck() (context.Context, func(), error)
-		}); ok {
-			return owner.AcquireHealthCheck()
-		}
-	}
-	return context.Background(), func() {}, nil
 }
 
 func (gb *GroupBase) healthCheck() {

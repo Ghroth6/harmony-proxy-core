@@ -23,6 +23,8 @@ type Config struct {
 	DHCP                bool
 	Peers               []string
 	Listeners           []string
+	STUNServers         []string
+	STUNServersV6       []string
 	NoListener          *bool
 	MappedListeners     []string
 	ExitNodes           []string
@@ -185,6 +187,12 @@ func (c Config) RenderTOML() (string, error) {
 		writeTOMLBoolField(&encoded, "dhcp", true)
 	}
 	writeTOMLStringArrayField(&encoded, "listeners", c.listeners())
+	if c.STUNServers != nil {
+		writeTOMLStringArrayField(&encoded, "stun_servers", c.STUNServers)
+	}
+	if c.STUNServersV6 != nil {
+		writeTOMLStringArrayField(&encoded, "stun_servers_v6", c.STUNServersV6)
+	}
 	if len(c.MappedListeners) > 0 {
 		writeTOMLStringArrayField(&encoded, "mapped_listeners", c.MappedListeners)
 	}

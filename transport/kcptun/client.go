@@ -2,13 +2,10 @@ package kcptun
 
 import (
 	"context"
-	"errors"
-	"io"
 	"net"
 	"sync"
 	"time"
 
-	"github.com/metacubex/mihomo/component/forwarding"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/metacubex/kcp-go"
@@ -28,15 +25,10 @@ type Client struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	numconn       uint16
-	muxes         []timedSession
-	rr            uint16
-	connMu        sync.Mutex
-	sessions      map[*smux.Session]struct{}
-	scavengerDone sync.WaitGroup
-	closing       sync.WaitGroup
-	closeOnce     sync.Once
-	closeErr      error
+	numconn uint16
+	muxes   []timedSession
+	rr      uint16
+	connMu  sync.Mutex
 
 	chScavenger chan timedSession
 }
@@ -57,51 +49,10 @@ func NewClient(config Config) *Client {
 
 func (c *Client) Close() error {
 	c.cancel()
-	c.closeOnce.Do(func() {
-		c.connMu.Lock()
-		for session := range c.sessions {
-			c.closeSessionLocked(session)
-		}
-		c.connMu.Unlock()
-		c.scavengerDone.Wait()
-		c.closing.Wait()
-	})
-	return c.closeErr
-}
-
-func (c *Client) closeSession(session *smux.Session) {
-	c.connMu.Lock()
-	c.closeSessionLocked(session)
-	c.connMu.Unlock()
-}
-
-// Called with connMu held. IsClosed includes read/protocol failures; it does
-// not prove that smux has closed the underlying KCP/UDP transport. Retain that
-// Close until it returns, without holding up selection or another close.
-func (c *Client) closeSessionLocked(session *smux.Session) {
-	if _, owned := c.sessions[session]; !owned {
-		return
-	}
-	delete(c.sessions, session)
-	c.closing.Add(1)
-	go func() {
-		defer c.closing.Done()
-		err := session.Close()
-		if err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
-			c.connMu.Lock()
-			c.closeErr = errors.Join(c.closeErr, err)
-			c.connMu.Unlock()
-		}
-	}()
+	return nil
 }
 
 func (c *Client) createConn(ctx context.Context, dial DialFn) (*smux.Session, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.ctx, cancel)
-	defer stop()
-	defer cancel()
-	ctx, release := forwarding.SharedDialContext(ctx)
-	defer release()
 	conn, addr, err := dial(ctx)
 	if err != nil {
 		return nil, err
@@ -149,34 +100,19 @@ func (c *Client) createConn(ctx context.Context, dial DialFn) (*smux.Session, er
 }
 
 func (c *Client) OpenStream(ctx context.Context, dial DialFn) (*smux.Stream, error) {
-	session, err := c.getSession(ctx, dial)
-	if err != nil {
-		return nil, err
-	}
-	// Opening a stream can perform I/O. Close must retain access to connMu
-	// and the session so it can interrupt that I/O.
-	return session.OpenStream()
-}
-
-func (c *Client) getSession(ctx context.Context, dial DialFn) (*smux.Session, error) {
-	c.connMu.Lock()
-	defer c.connMu.Unlock()
-	if c.ctx.Err() != nil {
-		return nil, net.ErrClosed
-	}
 	c.once.Do(func() {
 		// start scavenger if autoexpire is set
 		c.chScavenger = make(chan timedSession, 128)
 		if c.config.AutoExpire > 0 {
-			c.scavengerDone.Add(1)
-			go func() { defer c.scavengerDone.Done(); scavenger(c.ctx, c.chScavenger, &c.config, c.closeSession) }()
+			go scavenger(c.ctx, c.chScavenger, &c.config)
 		}
 
 		c.numconn = uint16(c.config.Conn)
 		c.muxes = make([]timedSession, c.config.Conn)
 		c.rr = uint16(0)
-		c.sessions = make(map[*smux.Session]struct{})
 	})
+
+	c.connMu.Lock()
 	idx := c.rr % c.numconn
 
 	// do auto expiration && reconnection
@@ -185,32 +121,20 @@ func (c *Client) getSession(ctx context.Context, dial DialFn) (*smux.Session, er
 		var err error
 		c.muxes[idx].session, err = c.createConn(ctx, dial)
 		if err != nil {
+			c.connMu.Unlock()
 			return nil, err
-		}
-		for session := range c.sessions {
-			if session.IsClosed() {
-				c.closeSessionLocked(session)
-			}
-		}
-		c.sessions[c.muxes[idx].session] = struct{}{}
-		if c.ctx.Err() != nil {
-			c.closeSessionLocked(c.muxes[idx].session)
-			return nil, net.ErrClosed
 		}
 		c.muxes[idx].expiryDate = time.Now().Add(time.Duration(c.config.AutoExpire) * time.Second)
 		if c.config.AutoExpire > 0 { // only when autoexpire set
-			select {
-			case c.chScavenger <- c.muxes[idx]:
-			case <-c.ctx.Done():
-				return nil, net.ErrClosed
-			}
+			c.chScavenger <- c.muxes[idx]
 		}
 
 	}
 	c.rr++
 	session := c.muxes[idx].session
+	c.connMu.Unlock()
 
-	return session, nil
+	return session.OpenStream()
 }
 
 // timedSession is a wrapper for smux.Session with expiry date
@@ -220,7 +144,7 @@ type timedSession struct {
 }
 
 // scavenger goroutine is used to close expired sessions
-func scavenger(ctx context.Context, ch chan timedSession, config *Config, closeSession func(*smux.Session)) {
+func scavenger(ctx context.Context, ch chan timedSession, config *Config) {
 	ticker := time.NewTicker(scavengePeriod * time.Second)
 	defer ticker.Stop()
 	var sessionList []timedSession
@@ -235,11 +159,10 @@ func scavenger(ctx context.Context, ch chan timedSession, config *Config, closeS
 			for k := range sessionList {
 				s := sessionList[k]
 				if s.session.IsClosed() {
-					closeSession(s.session)
-					log.Debugln("scavenger: retiring unusable session: %s", s.session.LocalAddr())
+					log.Debugln("scavenger: session normally closed: %s", s.session.LocalAddr())
 				} else if time.Now().After(s.expiryDate) {
-					closeSession(s.session)
-					log.Debugln("scavenger: retiring expired session: %s", s.session.LocalAddr())
+					s.session.Close()
+					log.Debugln("scavenger: session closed due to ttl: %s", s.session.LocalAddr())
 				} else {
 					newList = append(newList, sessionList[k])
 				}

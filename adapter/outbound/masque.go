@@ -18,7 +18,6 @@ import (
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/component/dialer"
-	"github.com/metacubex/mihomo/component/forwarding"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/dns"
@@ -115,16 +114,6 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 	if err := option.IPStack.validate(); err != nil {
 		return nil, err
 	}
-	// Parse fallible node DNS input before creating the protocol stack. Until
-	// construction returns, the caller cannot own or retire that stack for us.
-	var nameServers []dns.NameServer
-	if option.RemoteDnsResolve && len(option.Dns) > 0 {
-		var err error
-		nameServers, err = dns.ParseNameServer(option.Dns)
-		if err != nil {
-			return nil, err
-		}
-	}
 	outbound := &Masque{
 		Base: NewBase(BaseOption{
 			Name:         option.Name,
@@ -199,8 +188,6 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 		protocols.SetUnencryptedHTTP2(true)
 		outbound.h2Transport = &http.Transport{
 			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				ctx, release := forwarding.SharedDialContext(ctx)
-				defer release()
 				c, err := outbound.dialer.DialContext(ctx, "tcp", outbound.addr)
 				if err != nil {
 					return nil, err
@@ -262,12 +249,16 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 		}
 	}
 
-	if len(nameServers) > 0 {
-		for i := range nameServers {
-			nameServers[i].ProxyAdapter = outbound
+	if option.RemoteDnsResolve && len(option.Dns) > 0 {
+		nss, err := dns.ParseNameServer(option.Dns)
+		if err != nil {
+			return nil, err
+		}
+		for i := range nss {
+			nss[i].ProxyAdapter = outbound
 		}
 		outbound.resolver = dns.NewResolver(dns.Config{
-			Main: nameServers,
+			Main: nss,
 			IPv6: has6,
 		})
 	}
@@ -276,8 +267,6 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 }
 
 func (w *Masque) dialQuic(ctx context.Context) (net.PacketConn, *quic.Conn, error) {
-	ctx, release := forwarding.SharedDialContext(ctx)
-	defer release()
 	// without ConnectionIDLength set, backend occasionally throws PROTOCOL_VIOLATION and that closes our connection
 	pc, quicConn, err := common.DialQuic(ctx, w.addr, w.DialOptions(), w.dialer, w.tlsConfig, w.quicConfig, common.DialQuicOption{ConnectionIDLength: 20})
 	if err != nil {

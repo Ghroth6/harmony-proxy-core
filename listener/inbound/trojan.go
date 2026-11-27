@@ -47,7 +47,7 @@ func (o TrojanOption) Equal(config C.InboundConfig) bool {
 type Trojan struct {
 	*Base
 	config *TrojanOption
-	l      C.MultiAddrListener
+	l      *trojan.Listener
 	vs     LC.TrojanServer
 }
 
@@ -110,28 +110,18 @@ func (v *Trojan) Address() string {
 
 // Listen implements constant.InboundListener
 func (v *Trojan) Listen(tunnel C.Tunnel) error {
-	if v.l != nil {
-		return errAlreadyListening
-	}
-	next, err := trojan.New(v.vs, v.ListenConfig(), tunnel, v.Additions()...)
+	var err error
+	v.l, err = trojan.New(v.vs, v.ListenConfig(), tunnel, v.Additions()...)
 	if err != nil {
 		return err
 	}
-	v.l = next
 	log.Infoln("Trojan[%s] proxy listening at: %s", v.Name(), v.Address())
 	return nil
 }
 
 // Close implements constant.InboundListener
 func (v *Trojan) Close() error {
-	if v.l == nil {
-		return nil
-	}
-	if err := closeListener(v.l); err != nil {
-		return err
-	}
-	v.l = nil
-	return nil
+	return v.l.Close()
 }
 
 var _ C.InboundListener = (*Trojan)(nil)

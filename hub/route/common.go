@@ -2,6 +2,7 @@ package route
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -124,6 +125,11 @@ func wsUpgrade(r *http.Request, w http.ResponseWriter) (conn net.Conn, rw *bufio
 	header.Write(rw.Writer)
 	rw.Writer.WriteString("\r\n")
 	err = rw.Writer.Flush()
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	context.AfterFunc(r.Context(), func() { _ = conn.Close() })
 
 	return conn, rw, err
 }

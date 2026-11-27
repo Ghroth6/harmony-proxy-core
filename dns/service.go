@@ -11,19 +11,6 @@ import (
 
 type Service struct {
 	handler handler
-	owner   *ResolverOwner
-}
-
-// AcquireWorker borrows the same candidate owner for a captured adapter relay,
-// including idle TCP reads and UDP associations before an individual query.
-func (s *Service) AcquireWorker(ctx context.Context) (context.Context, func(), error) {
-	if s.owner != nil {
-		return s.owner.AcquireWorker(ctx)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	return ctx, func() {}, nil
 }
 
 // ServeMsg implement [resolver.Service] ResolveMsg
@@ -31,21 +18,10 @@ func (s *Service) ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
 	if len(msg.Question) == 0 {
 		return nil, errors.New("at least one question is required")
 	}
-	if s.owner != nil {
-		owned, finish, err := s.owner.begin(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer finish()
-		ctx = owned
-	}
 
 	r, err := s.handler(icontext.NewDNSContext(ctx), msg)
 	if err != nil {
 		return r, err
-	}
-	if s.owner != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
 	}
 
 	// echo back EDNS0: if the client asked with an OPT, reply with our own OPT.
@@ -65,9 +41,5 @@ func (s *Service) ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
 var _ resolver.Service = (*Service)(nil)
 
 func NewService(resolver resolver.Resolver, mapper *ResolverEnhancer) *Service {
-	service := &Service{handler: newHandler(resolver, mapper)}
-	if owned, ok := resolver.(interface{ dnsOwner() *ResolverOwner }); ok {
-		service.owner = owned.dnsOwner()
-	}
-	return service
+	return &Service{handler: newHandler(resolver, mapper)}
 }

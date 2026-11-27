@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"net"
 	"sync/atomic"
 	"time"
@@ -60,7 +59,8 @@ func (c *Client) CreateProxy(ctx context.Context, destination M.Socksaddr) (net.
 	}
 	err = M.SocksaddrSerializer.WriteAddrPort(conn, destination)
 	if err != nil {
-		return nil, errors.Join(err, conn.Close())
+		conn.Close()
+		return nil, err
 	}
 	return conn, nil
 }
@@ -68,7 +68,7 @@ func (c *Client) CreateProxy(ctx context.Context, destination M.Socksaddr) (net.
 func (c *Client) createOutboundTLSConnection(ctx context.Context) (net.Conn, error) {
 	conn, err := c.dialer.DialContext(ctx, N.NetworkTCP, c.server)
 	if err != nil {
-		return conn, err
+		return nil, err
 	}
 
 	b := buf.NewPacket()
@@ -86,14 +86,14 @@ func (c *Client) createOutboundTLSConnection(ctx context.Context) (net.Conn, err
 
 	tlsConn, err := vmess.StreamTLSConn(ctx, conn, c.tlsConfig)
 	if err != nil {
-		// The session client adopts even a failed dial's connection so its
-		// cleanup error and handle cannot disappear before Client.Close.
-		return conn, err
+		conn.Close()
+		return nil, err
 	}
 
 	_, err = b.WriteTo(tlsConn)
 	if err != nil {
-		return tlsConn, err
+		tlsConn.Close()
+		return nil, err
 	}
 	return tlsConn, nil
 }

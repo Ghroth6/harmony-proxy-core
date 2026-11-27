@@ -5,11 +5,9 @@ import (
 	"net"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
-	"github.com/metacubex/mihomo/component/forwarding"
 	"github.com/metacubex/mihomo/component/keepalive"
 	"github.com/metacubex/mihomo/component/mptcp"
 	C "github.com/metacubex/mihomo/constant"
-	"github.com/metacubex/mihomo/listener/internal/lifecycle"
 	"github.com/metacubex/mihomo/transport/socks5"
 )
 
@@ -43,7 +41,7 @@ func (l *Listener) handleTProxy(conn net.Conn, tunnel C.Tunnel, additions ...inb
 	tunnel.HandleTCPConn(inbound.NewSocket(target, conn, C.TPROXY, additions...))
 }
 
-func New(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listener, err error) {
+func New(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-TPROXY"),
@@ -59,8 +57,6 @@ func New(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listen
 		return nil, err
 	}
 
-	defer func() { lifecycle.Rollback(l, &err) }()
-
 	tl := l.(*net.TCPListener)
 	rc, err := tl.SyscallConn()
 	if err != nil {
@@ -71,7 +67,6 @@ func New(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (_ *Listen
 	if err != nil {
 		return nil, err
 	}
-	l = forwarding.WrapListener(l)
 
 	rl := &Listener{
 		listener: l,

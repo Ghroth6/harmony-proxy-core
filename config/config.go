@@ -1,10 +1,9 @@
 package config
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"github.com/metacubex/mihomo/common/lifecycle"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -23,7 +22,6 @@ import (
 	"github.com/metacubex/mihomo/component/age"
 	"github.com/metacubex/mihomo/component/auth"
 	"github.com/metacubex/mihomo/component/cidr"
-	"github.com/metacubex/mihomo/component/configresources"
 	"github.com/metacubex/mihomo/component/fakeip"
 	"github.com/metacubex/mihomo/component/geodata"
 	"github.com/metacubex/mihomo/component/process"
@@ -37,8 +35,6 @@ import (
 	"github.com/metacubex/mihomo/listener"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/log"
-	"github.com/metacubex/mihomo/mobile/policy/contract"
-	"github.com/metacubex/mihomo/ntp/ntp"
 	R "github.com/metacubex/mihomo/rules"
 	RB "github.com/metacubex/mihomo/rules/bundle"
 	RC "github.com/metacubex/mihomo/rules/common"
@@ -102,6 +98,9 @@ type GeoXUrl struct {
 	ASN     string `json:"asn"`
 	GeoSite string `json:"geo-site"`
 }
+
+// MobileUnixControllerSocket is the private application socket name.
+const MobileUnixControllerSocket = "control.sock"
 
 // Controller config
 type Controller struct {
@@ -184,7 +183,6 @@ type DNS struct {
 type Profile struct {
 	StoreSelected bool
 	StoreFakeIP   bool
-	Tracing       *bool
 }
 
 // TLS config
@@ -217,16 +215,6 @@ type Config struct {
 	Tunnels       []LC.Tunnel
 	Sniffer       *sniffer.Config
 	TLS           *TLS
-
-	// A pointer preserves ownership across shallow runtime copies of a candidate.
-	candidateResources     *configresources.Set
-	mobileNetwork          *mobileCandidateDialer
-	mobilePolicy           *contract.PreparedContext
-	mobilePolicyResources  *MobilePolicyResources
-	mobileAdapterResources *lifecycle.Group
-	mobilePolicyFailure    func(string)
-	mobileDNS              *mobileDNS
-	mobileNTP              *ntp.OwnedService
 }
 
 type RawCors struct {
@@ -290,6 +278,7 @@ type RawTun struct {
 	Enable              bool       `yaml:"enable" json:"enable"`
 	Device              string     `yaml:"device" json:"device"`
 	Stack               C.TUNStack `yaml:"stack" json:"stack"`
+	DNSMode             string     `yaml:"dns-mode" json:"dns-mode"`
 	DNSHijack           []string   `yaml:"dns-hijack" json:"dns-hijack"`
 	AutoRoute           bool       `yaml:"auto-route" json:"auto-route"`
 	AutoDetectInterface bool       `yaml:"auto-detect-interface" json:"auto-detect-interface"`
@@ -376,9 +365,8 @@ type RawExperimental struct {
 }
 
 type RawProfile struct {
-	StoreSelected bool  `yaml:"store-selected" json:"store-selected"`
-	StoreFakeIP   bool  `yaml:"store-fake-ip" json:"store-fake-ip"`
-	Tracing       *bool `yaml:"tracing,omitempty" json:"tracing,omitempty"`
+	StoreSelected bool `yaml:"store-selected" json:"store-selected"`
+	StoreFakeIP   bool `yaml:"store-fake-ip" json:"store-fake-ip"`
 }
 
 type RawGeoXUrl struct {
@@ -418,6 +406,10 @@ type RawTLS struct {
 }
 
 type RawConfig struct {
+	MobileRuleResources           bool                    `yaml:"-" json:"-"`
+	MobileGeo                     RC.ParseRuleFunc        `yaml:"-" json:"-"`
+	MobileGeoInactive             RC.ParseRuleFunc        `yaml:"-" json:"-"`
+	MobileProxyResources          bool                    `yaml:"-" json:"-"`
 	Port                          int                     `yaml:"port" json:"port"`
 	SocksPort                     int                     `yaml:"socks-port" json:"socks-port"`
 	RedirPort                     int                     `yaml:"redir-port" json:"redir-port"`
@@ -485,6 +477,8 @@ type RawConfig struct {
 	TLS           RawTLS                    `yaml:"tls" json:"tls"`
 
 	ClashForAndroid RawClashForAndroid `yaml:"clash-for-android" json:"clash-for-android"`
+
+	MobileZeroTierPlanet func(string) ([]byte, error) `yaml:"-" json:"-"`
 }
 
 // Parse config
@@ -598,10 +592,10 @@ func DefaultRawConfig() *RawConfig {
 			StoreSelected: true,
 		},
 		GeoXUrl: RawGeoXUrl{
-			Mmdb:    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
+			Mmdb:    DefaultCountryGeoURL,
 			ASN:     "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb",
 			GeoIp:   "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat",
-			GeoSite: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
+			GeoSite: DefaultSiteGeoURL,
 		},
 		Sniffer: RawSniffer{
 			Enable:          false,
@@ -622,9 +616,20 @@ func DefaultRawConfig() *RawConfig {
 }
 
 func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
-	// config with default value
-	rawCfg := DefaultRawConfig()
+	return unmarshalRawConfig(buf, DefaultRawConfig())
+}
 
+var initialGeoMode = geodata.GeodataMode()
+
+// UnmarshalManagedConfig gives each mobile candidate the same compiled Geo
+// mode default. A previous active configuration cannot change its default.
+func UnmarshalManagedConfig(buf []byte) (*RawConfig, error) {
+	raw := DefaultRawConfig()
+	raw.GeodataMode = initialGeoMode
+	return unmarshalRawConfig(buf, raw)
+}
+
+func unmarshalRawConfig(buf []byte, rawCfg *RawConfig) (*RawConfig, error) {
 	// decrypt config
 	buf, err := age.DecryptBytes(buf)
 	if err != nil {
@@ -639,14 +644,7 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
 }
 
 func ParseRawConfig(rawCfg *RawConfig) (_ *Config, err error) {
-	config := &Config{candidateResources: &configresources.Set{}}
-	defer func() {
-		if err != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			err = errors.Join(err, config.Discard(ctx))
-		}
-	}()
+	config := &Config{}
 	log.Infoln("Start initial configuration in progress") //Segment finished in xxm
 	startTime := time.Now()
 
@@ -698,12 +696,20 @@ func ParseRawConfig(rawCfg *RawConfig) (_ *Config, err error) {
 	}
 	config.TLS = tlsCfg
 
-	proxies, providers, err := parseProxiesInto(rawCfg, config.candidateResources)
+	proxies, providers, err := parseProxies(rawCfg)
 	if err != nil {
 		return nil, err
 	}
 	config.Proxies = proxies
 	config.Providers = providers
+	parsed := false
+	defer func() {
+		if !parsed {
+			if releaseErr := errors.Join(ReleaseProxyState(proxies, providers), ReleaseRuleProviders(config.RuleProviders)); releaseErr != nil {
+				err = errors.Join(err, releaseErr)
+			}
+		}
+	}()
 
 	listeners, err := parseListeners(rawCfg)
 	if err != nil {
@@ -713,7 +719,7 @@ func ParseRawConfig(rawCfg *RawConfig) (_ *Config, err error) {
 
 	log.Infoln("Geodata Loader mode: %s", geodata.LoaderName())
 	log.Infoln("Geosite Matcher implementation: %s", geodata.SiteMatcherName())
-	ruleProviders, err := parseRuleProviders(rawCfg, config.candidateResources)
+	ruleProviders, err := parseRuleProviders(rawCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -725,7 +731,7 @@ func ParseRawConfig(rawCfg *RawConfig) (_ *Config, err error) {
 	}
 	config.SubRules = subRules
 
-	rules, err := parseRules(rawCfg.Rule, proxies, ruleProviders, subRules, "rules")
+	rules, err := parseRules(rawCfg.Rule, proxies, ruleProviders, subRules, "rules", R.WithGeo(rawCfg.MobileGeo))
 	if err != nil {
 		return nil, err
 	}
@@ -767,7 +773,7 @@ func ParseRawConfig(rawCfg *RawConfig) (_ *Config, err error) {
 		}
 	}
 
-	config.Sniffer, err = parseSniffer(rawCfg.Sniffer, ruleProviders)
+	config.Sniffer, err = parseSniffer(rawCfg.Sniffer, ruleProviders, resourceRuleParser(rawCfg, rawCfg.Sniffer.Enable))
 	if err != nil {
 		return nil, err
 	}
@@ -775,7 +781,28 @@ func ParseRawConfig(rawCfg *RawConfig) (_ *Config, err error) {
 	elapsedTime := time.Since(startTime) / time.Millisecond                     // duration in ms
 	log.Infoln("Initial configuration complete, total time: %dms", elapsedTime) //Segment finished in xxm
 
+	parsed = true
 	return config, nil
+}
+
+var ErrProxyRelease = errors.New("proxy resources could not be released")
+
+// ReleaseProxyState releases a proxy set that was never applied or has
+// already been replaced by its owner. Providers stop before their adapters.
+func ReleaseProxyState(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) error {
+	var release error
+	for _, provider := range providers {
+		if closer, ok := provider.(io.Closer); ok {
+			release = errors.Join(release, closer.Close())
+		}
+	}
+	for _, proxy := range proxies {
+		release = errors.Join(release, proxy.Close())
+	}
+	if release != nil {
+		return errors.Join(ErrProxyRelease, release)
+	}
+	return nil
 }
 
 //go:linkname temporaryUpdateGeneral
@@ -901,28 +928,19 @@ func parseTLS(cfg *RawConfig) (*TLS, error) {
 }
 
 func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
-	owned := &configresources.Set{}
-	defer func() {
-		if err != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			err = errors.Join(err, owned.Close(ctx))
-		}
-	}()
-	return parseProxiesInto(cfg, owned)
-}
-
-func parseProxiesInto(cfg *RawConfig, owned *configresources.Set, mobileOptions ...adapter.ProxyOption) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
-	return parseProxiesWithBuiltins(cfg, owned, nil, mobileOptions...)
-}
-
-func parseProxiesWithBuiltins(cfg *RawConfig, owned *configresources.Set, wrapBuiltin func(C.ProxyAdapter) C.ProxyAdapter, mobileOptions ...adapter.ProxyOption) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
 	proxies = make(map[string]C.Proxy)
 	providersMap = make(map[string]P.ProxyProvider)
+	ownedProxies, ownedProviders := proxies, providersMap
+	parsed := false
+	defer func() {
+		if !parsed {
+			if releaseErr := ReleaseProxyState(ownedProxies, ownedProviders); releaseErr != nil {
+				err = errors.Join(err, releaseErr)
+			}
+		}
+	}()
 	proxiesConfig := cfg.Proxy
-	// Sorting construction dependencies must not rewrite original group order;
-	// mobile planning binds identities to that order independently of this DAG.
-	groupsConfig := slices.Clone(cfg.ProxyGroup)
+	groupsConfig := cfg.ProxyGroup
 	providersConfig := cfg.ProxyProvider
 
 	var (
@@ -930,7 +948,6 @@ func parseProxiesWithBuiltins(cfg *RawConfig, owned *configresources.Set, wrapBu
 		AllProxies []string
 		hasGlobal  bool
 	)
-	groupIndexes := make(map[string]int)
 
 	proxies["DIRECT"] = adapter.NewProxy(outbound.NewDirect())
 	proxies["REJECT"] = adapter.NewProxy(outbound.NewReject())
@@ -938,26 +955,21 @@ func parseProxiesWithBuiltins(cfg *RawConfig, owned *configresources.Set, wrapBu
 	proxies["COMPATIBLE"] = adapter.NewProxy(outbound.NewCompatible())
 	proxies["PASS"] = adapter.NewProxy(outbound.NewPass())
 	proxies["PASS-RULE"] = adapter.NewProxy(outbound.NewPassRule())
-	for name, proxy := range proxies {
-		if wrapBuiltin != nil {
-			proxy = adapter.NewProxy(wrapBuiltin(proxy.Adapter()))
-			proxies[name] = proxy
-		}
-		owned.AddProxy(proxy)
-	}
 	proxyList = append(proxyList, "DIRECT", "REJECT")
 
 	// parse proxy
 	for idx, mapping := range proxiesConfig {
-		proxy, err := adapter.ParseProxy(mapping, append([]adapter.ProxyOption{adapter.WithTunnelForAPI(T.Tunnel)}, mobileOptions...)...)
+		proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(T.Tunnel), adapter.WithZeroTierPlanetReader(cfg.MobileZeroTierPlanet))
 		if err != nil {
-			return nil, nil, &semanticParseError{code: "PROXY_INVALID", field: fmt.Sprintf("proxies[%d]", idx), cause: fmt.Errorf("proxy %d: %w", idx, err)}
+			return nil, nil, fmt.Errorf("proxy %d: %w", idx, err)
 		}
-		// Adopt before duplicate-name validation: this object is not yet in the map.
-		owned.AddProxy(proxy)
 
 		if _, exist := proxies[proxy.Name()]; exist {
-			return nil, nil, fmt.Errorf("proxy %s is the duplicate name", proxy.Name())
+			duplicate := fmt.Errorf("proxy %s is the duplicate name", proxy.Name())
+			if releaseErr := proxy.Close(); releaseErr != nil {
+				duplicate = errors.Join(duplicate, ErrProxyRelease, releaseErr)
+			}
+			return nil, nil, duplicate
 		}
 		proxies[proxy.Name()] = proxy
 		proxyList = append(proxyList, proxy.Name())
@@ -973,29 +985,31 @@ func parseProxiesWithBuiltins(cfg *RawConfig, owned *configresources.Set, wrapBu
 		if groupName == "GLOBAL" {
 			hasGlobal = true
 		}
-		groupIndexes[groupName] = idx
 		proxyList = append(proxyList, groupName)
 	}
 
 	// check if any loop exists and sort the ProxyGroups
 	if err := proxyGroupsDagSort(groupsConfig); err != nil {
-		return nil, nil, &semanticParseError{code: "GROUP_INVALID", field: "proxy-groups", cause: err}
+		return nil, nil, err
 	}
 
 	var AllProviders []string
+	parseProvider := provider.ParseProxyProvider
+	if cfg.MobileProxyResources {
+		parseProvider = provider.ParseScopedProxyProvider
+	}
 	// parse and initial providers
 	for name, mapping := range providersConfig {
 		if name == provider.ReservedName {
 			return nil, nil, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
 		}
 
-		pd, err := provider.ParseProxyProvider(name, mapping, T.Tunnel, mobileOptions...)
+		pd, err := parseProvider(name, mapping, T.Tunnel)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse proxy provider %s error: %w", name, err)
 		}
 
 		providersMap[name] = pd
-		ownProvider(owned, pd)
 		AllProviders = append(AllProviders, name)
 	}
 
@@ -1005,26 +1019,20 @@ func parseProxiesWithBuiltins(cfg *RawConfig, owned *configresources.Set, wrapBu
 	// parse proxy group
 	for idx, mapping := range groupsConfig {
 		group, err := outboundgroup.ParseProxyGroup(mapping, proxies, providersMap, AllProxies, AllProviders)
-		// Group parsing may construct a compatible provider before a later error.
-		for _, pd := range providersMap {
-			ownProvider(owned, pd)
-		}
 		if err != nil {
-			code, field := "GROUP_INVALID", fmt.Sprintf("proxy-groups[%d]", groupIndexes[mapping["name"].(string)])
-			if errors.Is(err, outboundgroup.ErrProxyNotFound) {
-				code, field = "GROUP_REFERENCE_INVALID", field+".proxies"
-			}
-			return nil, nil, &semanticParseError{code: code, field: field, cause: fmt.Errorf("proxy group[%d]: %w", idx, err)}
+			return nil, nil, fmt.Errorf("proxy group[%d]: %w", idx, err)
 		}
-		owned.AddAdapter(group)
 
 		groupName := group.Name()
 		if _, exist := proxies[groupName]; exist {
-			return nil, nil, fmt.Errorf("proxy group %s: the duplicate name", groupName)
+			duplicate := fmt.Errorf("proxy group %s: the duplicate name", groupName)
+			if releaseErr := group.Close(); releaseErr != nil {
+				duplicate = errors.Join(duplicate, ErrProxyRelease, releaseErr)
+			}
+			return nil, nil, duplicate
 		}
 
 		proxies[groupName] = adapter.NewProxy(group)
-		owned.AddProxy(proxies[groupName])
 	}
 
 	var ps []C.Proxy
@@ -1037,7 +1045,6 @@ func parseProxiesWithBuiltins(cfg *RawConfig, owned *configresources.Set, wrapBu
 	hc := provider.NewHealthCheck(ps, "", 5000, 0, true, nil)
 	pd, _ := provider.NewCompatibleProvider(provider.ReservedName, ps, hc)
 	providersMap[provider.ReservedName] = pd
-	ownProvider(owned, pd)
 
 	if !hasGlobal {
 		global, err := outboundgroup.NewSelector(
@@ -1052,7 +1059,6 @@ func parseProxiesWithBuiltins(cfg *RawConfig, owned *configresources.Set, wrapBu
 			return nil, nil, fmt.Errorf("new GLOBAL proxy group error: %w", err)
 		}
 		proxies["GLOBAL"] = adapter.NewProxy(global)
-		owned.AddProxy(proxies["GLOBAL"])
 	}
 
 	// validate dialer-proxy references
@@ -1060,6 +1066,7 @@ func parseProxiesWithBuiltins(cfg *RawConfig, owned *configresources.Set, wrapBu
 		return nil, nil, err
 	}
 
+	parsed = true
 	return proxies, providersMap, nil
 }
 
@@ -1082,27 +1089,52 @@ func parseListeners(cfg *RawConfig) (listeners map[string]C.InboundListener, err
 	return
 }
 
-func parseRuleProviders(cfg *RawConfig, owned *configresources.Set) (ruleProviders map[string]P.RuleProvider, err error) {
+func parseRuleProviders(cfg *RawConfig) (ruleProviders map[string]P.RuleProvider, err error) {
 	RP.SetTunnel(T.Tunnel)
 	ruleProviders = map[string]P.RuleProvider{}
+	parse := R.WithGeo(cfg.MobileGeo)
+	if cfg.MobileRuleResources {
+		scoped := parse
+		parse = func(kind, payload, target string, params []string, subRules map[string][]C.Rule) (C.Rule, error) {
+			if RuleRequiresResource(kind) && (cfg.MobileGeo == nil || !IsGeoRule(kind)) {
+				return nil, fmt.Errorf("rule provider depends on a separate resource: %s", kind)
+			}
+			return scoped(kind, payload, target, params, subRules)
+		}
+	}
 	// parse rule provider
 	for name, mapping := range cfg.RuleProvider {
-		rp, err := RP.ParseRuleProvider(name, mapping, R.ParseRule, RB.MakeBundleFile)
+		rp, err := RP.ParseRuleProvider(name, mapping, parse, RB.MakeBundleFile)
 		if err != nil {
+			_ = ReleaseRuleProviders(ruleProviders)
 			return nil, err
 		}
 
 		ruleProviders[name] = rp
-		owned.AddProvider(rp)
 	}
 	return
 }
 
-func parseSubRules(cfg *RawConfig, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider) (subRules map[string][]C.Rule, err error) {
-	return parseSubRulesWith(cfg, proxies, ruleProviders, R.ParseRule)
+func RuleRequiresResource(kind string) bool {
+	switch kind {
+	case "GEOSITE", "GEOIP", "SRC-GEOIP", "IP-ASN", "SRC-IP-ASN", "AND", "OR", "NOT", "SUB-RULE", "RULE-SET":
+		return true
+	default:
+		return false
+	}
 }
 
-func parseSubRulesWith(cfg *RawConfig, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider, parse RC.ParseRuleFunc) (subRules map[string][]C.Rule, err error) {
+func ReleaseRuleProviders(providers map[string]P.RuleProvider) error {
+	var err error
+	for _, provider := range providers {
+		if closer, ok := provider.(io.Closer); ok {
+			err = errors.Join(err, closer.Close())
+		}
+	}
+	return err
+}
+
+func parseSubRules(cfg *RawConfig, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider) (subRules map[string][]C.Rule, err error) {
 	subRules = map[string][]C.Rule{}
 	for name := range cfg.SubRules {
 		subRules[name] = make([]C.Rule, 0)
@@ -1112,7 +1144,7 @@ func parseSubRulesWith(cfg *RawConfig, proxies map[string]C.Proxy, ruleProviders
 			return nil, fmt.Errorf("sub-rule name is empty")
 		}
 		var rules []C.Rule
-		rules, err = parseRulesWith(rawRules, proxies, ruleProviders, subRules, fmt.Sprintf("sub-rules[%s]", name), parse)
+		rules, err = parseRules(rawRules, proxies, ruleProviders, subRules, fmt.Sprintf("sub-rules[%s]", name), R.WithGeo(cfg.MobileGeo))
 		if err != nil {
 			return nil, err
 		}
@@ -1165,23 +1197,19 @@ func verifySubRuleCircularReferences(n string, subRules map[string][]C.Rule, arr
 	return nil
 }
 
-func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider, subRules map[string][]C.Rule, format string) ([]C.Rule, error) {
-	return parseRulesWith(rulesConfig, proxies, ruleProviders, subRules, format, R.ParseRule)
-}
-
-func parseRulesWith(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider, subRules map[string][]C.Rule, format string, parse RC.ParseRuleFunc) ([]C.Rule, error) {
+func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider, subRules map[string][]C.Rule, format string, parse RC.ParseRuleFunc) ([]C.Rule, error) {
 	var rules []C.Rule
 
 	// parse rules
 	for idx, line := range rulesConfig {
 		tp, payload, target, params := RC.ParseRulePayload(line, true)
 		if target == "" {
-			return nil, &semanticParseError{code: "RULE_INVALID", field: fmt.Sprintf("%s[%d]", format, idx), cause: fmt.Errorf("%s[%d] [%s] error: format invalid", format, idx, line)}
+			return nil, fmt.Errorf("%s[%d] [%s] error: format invalid", format, idx, line)
 		}
 
 		if _, ok := proxies[target]; !ok {
 			if tp != "SUB-RULE" {
-				return nil, &semanticParseError{code: "RULE_REFERENCE_INVALID", field: fmt.Sprintf("%s[%d]", format, idx), cause: fmt.Errorf("%s[%d] [%s] error: proxy [%s] not found", format, idx, line, target)}
+				return nil, fmt.Errorf("%s[%d] [%s] error: proxy [%s] not found", format, idx, line, target)
 			} else if _, ok = subRules[target]; !ok {
 				return nil, fmt.Errorf("%s[%d] [%s] error: sub-rule [%s] not found", format, idx, line, target)
 			}
@@ -1189,7 +1217,7 @@ func parseRulesWith(rulesConfig []string, proxies map[string]C.Proxy, ruleProvid
 
 		parsed, parseErr := parse(tp, payload, target, params, subRules)
 		if parseErr != nil {
-			return nil, &semanticParseError{code: "RULE_INVALID", field: fmt.Sprintf("%s[%d]", format, idx), cause: fmt.Errorf("%s[%d] [%s] error: %s", format, idx, line, parseErr.Error())}
+			return nil, fmt.Errorf("%s[%d] [%s] error: %w", format, idx, line, parseErr)
 		}
 
 		for _, name := range parsed.ProviderNames() {
@@ -1411,7 +1439,7 @@ func parsePureDNSServer(server string) string {
 	}
 }
 
-func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], adapterName string, ruleProviders map[string]P.RuleProvider, respectRules bool, preferH3 bool, parsers ...RC.ParseRuleFunc) ([]dns.Policy, error) {
+func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], adapterName string, ruleProviders map[string]P.RuleProvider, respectRules bool, preferH3 bool, parse RC.ParseRuleFunc) ([]dns.Policy, error) {
 	var policy []dns.Policy
 
 	for pair := nsPolicy.Oldest(); pair != nil; pair = pair.Next() {
@@ -1464,14 +1492,14 @@ func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], adapter
 
 		if strings.HasPrefix(domain, "rule-set:") {
 			domainSetName := domain[9:]
-			matcher, err := parseDomainRuleSet(domainSetName, adapterName, ruleProviders, parsers...)
+			matcher, err := parseDomainRuleSet(domainSetName, adapterName, ruleProviders)
 			if err != nil {
 				return nil, err
 			}
 			policy[idx] = dns.Policy{Matcher: matcher, NameServers: nameservers}
 		} else if strings.HasPrefix(domain, "geosite:") {
 			country := domain[8:]
-			matcher, err := parseDNSDomainGeo(country, adapterName, parsers...)
+			matcher, err := geositeRule(parse, country, adapterName)
 			if err != nil {
 				return nil, err
 			}
@@ -1486,12 +1514,9 @@ func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], adapter
 	return policy, nil
 }
 
-func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, inputs ...*MobilePolicyResources) (*DNS, error) {
-	var parsers []RC.ParseRuleFunc
-	if len(inputs) == 1 && inputs[0] != nil {
-		parsers = []RC.ParseRuleFunc{inputs[0].ParseRule}
-	}
+func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS, error) {
 	cfg := rawCfg.DNS
+	parse := resourceRuleParser(rawCfg, cfg.Enable)
 	if cfg.Enable && len(cfg.NameServer) == 0 {
 		return nil, fmt.Errorf("if DNS configuration is turned on, NameServer cannot be empty")
 	}
@@ -1522,7 +1547,7 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, inputs
 		return nil, err
 	}
 
-	if dnsCfg.NameServerPolicy, err = parseNameServerPolicy(cfg.NameServerPolicy, "dns.nameserver-policy", ruleProviders, cfg.RespectRules, cfg.PreferH3, parsers...); err != nil {
+	if dnsCfg.NameServerPolicy, err = parseNameServerPolicy(cfg.NameServerPolicy, "dns.nameserver-policy", ruleProviders, cfg.RespectRules, cfg.PreferH3, parse); err != nil {
 		return nil, err
 	}
 
@@ -1530,7 +1555,7 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, inputs
 		return nil, err
 	}
 
-	if dnsCfg.ProxyServerPolicy, err = parseNameServerPolicy(cfg.ProxyServerNameserverPolicy, "dns.proxy-server-nameserver-policy", ruleProviders, false, cfg.PreferH3, parsers...); err != nil {
+	if dnsCfg.ProxyServerPolicy, err = parseNameServerPolicy(cfg.ProxyServerNameserverPolicy, "dns.proxy-server-nameserver-policy", ruleProviders, false, cfg.PreferH3, parse); err != nil {
 		return nil, err
 	}
 	if len(dnsCfg.ProxyServerPolicy) != 0 && len(dnsCfg.ProxyServerNameserver) == 0 {
@@ -1601,13 +1626,13 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, inputs
 		skipper := &fakeip.Skipper{Mode: cfg.FakeIPFilterMode}
 
 		if cfg.FakeIPFilterMode == C.FilterRule {
-			rules, err := parseFakeIPRules(cfg.FakeIPFilter, ruleProviders, parsers...)
+			rules, err := parseFakeIPRules(cfg.FakeIPFilter, ruleProviders, parse)
 			if err != nil {
 				return nil, err
 			}
 			skipper.Rules = rules
 		} else {
-			host, err := parseDomain(cfg.FakeIPFilter, fakeIPDomainSetBuilder, "dns.fake-ip-filter", ruleProviders, parsers...)
+			host, err := parseDomain(cfg.FakeIPFilter, fakeIPDomainSetBuilder, "dns.fake-ip-filter", ruleProviders, parse)
 			if err != nil {
 				return nil, err
 			}
@@ -1618,18 +1643,10 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, inputs
 		dnsCfg.FakeIPTTL = cfg.FakeIPTTL
 
 		if dnsCfg.FakeIPRange.IsValid() {
-			var scoped *fakeip.ScopedPersistence
-			if len(inputs) != 0 && rawCfg.Profile.StoreFakeIP {
-				if inputs[0] == nil || inputs[0].FakeIPState == nil {
-					return nil, errors.New("POLICY_FAKEIP_STATE_INVALID")
-				}
-				scoped = inputs[0].FakeIPState
-			}
 			pool, err := fakeip.New(fakeip.Options{
-				IPNet:             dnsCfg.FakeIPRange,
-				Size:              1000,
-				Persistence:       rawCfg.Profile.StoreFakeIP,
-				ScopedPersistence: scoped,
+				IPNet:       dnsCfg.FakeIPRange,
+				Size:        1000,
+				Persistence: rawCfg.Profile.StoreFakeIP,
 			})
 			if err != nil {
 				return nil, err
@@ -1638,18 +1655,10 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, inputs
 		}
 
 		if dnsCfg.FakeIPRange6.IsValid() {
-			var scoped *fakeip.ScopedPersistence
-			if len(inputs) != 0 && rawCfg.Profile.StoreFakeIP {
-				if inputs[0] == nil || inputs[0].FakeIPState == nil {
-					return nil, errors.New("POLICY_FAKEIP_STATE_INVALID")
-				}
-				scoped = inputs[0].FakeIPState
-			}
 			pool6, err := fakeip.New(fakeip.Options{
-				IPNet:             dnsCfg.FakeIPRange6,
-				Size:              1000,
-				Persistence:       rawCfg.Profile.StoreFakeIP,
-				ScopedPersistence: scoped,
+				IPNet:       dnsCfg.FakeIPRange6,
+				Size:        1000,
+				Persistence: rawCfg.Profile.StoreFakeIP,
 			})
 			if err != nil {
 				return nil, err
@@ -1664,7 +1673,7 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, inputs
 
 	if len(cfg.Fallback) != 0 {
 		if cfg.FallbackFilter.GeoIP {
-			matcher, err := parseDNSIPGeo(cfg.FallbackFilter.GeoIPCode, "dns.fallback-filter.geoip", true, parsers...)
+			matcher, err := geoipRule(parse, cfg.FallbackFilter.GeoIPCode, "dns.fallback-filter.geoip", true)
 			if err != nil {
 				return nil, fmt.Errorf("load GeoIP dns fallback filter error, %w", err)
 			}
@@ -1699,7 +1708,7 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, inputs
 		if len(cfg.FallbackFilter.GeoSite) > 0 {
 			log.Warnln("replace fallback-filter.geosite with nameserver-policy, it will be removed in the future")
 			for idx, geoSite := range cfg.FallbackFilter.GeoSite {
-				matcher, err := parseDNSDomainGeo(geoSite, "dns.fallback-filter.geosite", parsers...)
+				matcher, err := geositeRule(parse, geoSite, "dns.fallback-filter.geosite")
 				if err != nil {
 					return nil, fmt.Errorf("DNS FallbackGeosite[%d] format error: %w", idx, err)
 				}
@@ -1712,7 +1721,7 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, inputs
 	return dnsCfg, nil
 }
 
-func parseFakeIPRules(rawRules []string, ruleProviders map[string]P.RuleProvider, parsers ...RC.ParseRuleFunc) ([]C.Rule, error) {
+func parseFakeIPRules(rawRules []string, ruleProviders map[string]P.RuleProvider, parse RC.ParseRuleFunc) ([]C.Rule, error) {
 	var rules []C.Rule
 
 	for idx, line := range rawRules {
@@ -1737,11 +1746,7 @@ func parseFakeIPRules(rawRules []string, ruleProviders map[string]P.RuleProvider
 			}
 		}
 
-		parser := R.ParseRule
-		if len(parsers) == 1 {
-			parser = parsers[0]
-		}
-		parsed, err := parser(tp, payload, action, params, nil)
+		parsed, err := parse(tp, payload, action, params, nil)
 		if err != nil {
 			return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: %w", idx, line, err)
 		}
@@ -1793,6 +1798,7 @@ func parseTun(rawTun RawTun, dns *DNS, general *General) error {
 		Enable:              rawTun.Enable,
 		Device:              rawTun.Device,
 		Stack:               rawTun.Stack,
+		DNSMode:             rawTun.DNSMode,
 		DNSHijack:           rawTun.DNSHijack,
 		AutoRoute:           rawTun.AutoRoute,
 		AutoDetectInterface: rawTun.AutoDetectInterface,
@@ -1868,7 +1874,7 @@ func parseTuicServer(rawTuic RawTuicServer, general *General) error {
 	return nil
 }
 
-func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider, parsers ...RC.ParseRuleFunc) (*sniffer.Config, error) {
+func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider, parse RC.ParseRuleFunc) (*sniffer.Config, error) {
 	snifferConfig := &sniffer.Config{
 		Enable:          snifferRaw.Enable,
 		ForceDnsMapping: snifferRaw.ForceDnsMapping,
@@ -1931,25 +1937,25 @@ func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider
 
 	snifferConfig.Sniffers = loadSniffer
 
-	forceDomain, err := parseDomain(snifferRaw.ForceDomain, nil, "sniffer.force-domain", ruleProviders, parsers...)
+	forceDomain, err := parseDomain(snifferRaw.ForceDomain, nil, "sniffer.force-domain", ruleProviders, parse)
 	if err != nil {
 		return nil, err
 	}
 	snifferConfig.ForceDomain = forceDomain
 
-	skipSrcAddress, err := parseIPCIDR(snifferRaw.SkipSrcAddress, nil, "sniffer.skip-src-address", ruleProviders, parsers...)
+	skipSrcAddress, err := parseIPCIDR(snifferRaw.SkipSrcAddress, nil, "sniffer.skip-src-address", ruleProviders, parse)
 	if err != nil {
 		return nil, fmt.Errorf("error in skip-src-address, error:%w", err)
 	}
 	snifferConfig.SkipSrcAddress = skipSrcAddress
 
-	skipDstAddress, err := parseIPCIDR(snifferRaw.SkipDstAddress, nil, "sniffer.skip-dst-address", ruleProviders, parsers...)
+	skipDstAddress, err := parseIPCIDR(snifferRaw.SkipDstAddress, nil, "sniffer.skip-dst-address", ruleProviders, parse)
 	if err != nil {
 		return nil, fmt.Errorf("error in skip-dst-address, error:%w", err)
 	}
 	snifferConfig.SkipDstAddress = skipDstAddress
 
-	skipDomain, err := parseDomain(snifferRaw.SkipDomain, nil, "sniffer.skip-domain", ruleProviders, parsers...)
+	skipDomain, err := parseDomain(snifferRaw.SkipDomain, nil, "sniffer.skip-domain", ruleProviders, parse)
 	if err != nil {
 		return nil, err
 	}
@@ -1958,7 +1964,7 @@ func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider
 	return snifferConfig, nil
 }
 
-func parseIPCIDR(addresses []string, cidrSet *cidr.IpCidrSet, adapterName string, ruleProviders map[string]P.RuleProvider, parsers ...RC.ParseRuleFunc) (matchers []C.IpMatcher, err error) {
+func parseIPCIDR(addresses []string, cidrSet *cidr.IpCidrSet, adapterName string, ruleProviders map[string]P.RuleProvider, parse RC.ParseRuleFunc) (matchers []C.IpMatcher, err error) {
 	var matcher C.IpMatcher
 	for _, ipcidr := range addresses {
 		ipcidrLower := strings.ToLower(ipcidr)
@@ -1967,7 +1973,7 @@ func parseIPCIDR(addresses []string, cidrSet *cidr.IpCidrSet, adapterName string
 			subkeys = subkeys[1:]
 			subkeys = strings.Split(subkeys[0], ",")
 			for _, country := range subkeys {
-				matcher, err = parseDNSIPGeo(country, adapterName, false, parsers...)
+				matcher, err = geoipRule(parse, country, adapterName, false)
 				if err != nil {
 					return nil, err
 				}
@@ -1978,7 +1984,7 @@ func parseIPCIDR(addresses []string, cidrSet *cidr.IpCidrSet, adapterName string
 			subkeys = subkeys[1:]
 			subkeys = strings.Split(subkeys[0], ",")
 			for _, domainSetName := range subkeys {
-				matcher, err = parseIPRuleSet(domainSetName, adapterName, ruleProviders, parsers...)
+				matcher, err = parseIPRuleSet(domainSetName, adapterName, ruleProviders)
 				if err != nil {
 					return nil, err
 				}
@@ -2005,7 +2011,7 @@ func parseIPCIDR(addresses []string, cidrSet *cidr.IpCidrSet, adapterName string
 	return
 }
 
-func parseDomain(domains []string, domainSetBuilder *trie.DomainSetBuilder, adapterName string, ruleProviders map[string]P.RuleProvider, parsers ...RC.ParseRuleFunc) (matchers []C.DomainMatcher, err error) {
+func parseDomain(domains []string, domainSetBuilder *trie.DomainSetBuilder, adapterName string, ruleProviders map[string]P.RuleProvider, parse RC.ParseRuleFunc) (matchers []C.DomainMatcher, err error) {
 	var matcher C.DomainMatcher
 	for idx, domain := range domains {
 		domainLower := strings.ToLower(domain)
@@ -2014,7 +2020,7 @@ func parseDomain(domains []string, domainSetBuilder *trie.DomainSetBuilder, adap
 			subkeys = subkeys[1:]
 			subkeys = strings.Split(subkeys[0], ",")
 			for _, country := range subkeys {
-				matcher, err = parseDNSDomainGeo(country, adapterName, parsers...)
+				matcher, err = geositeRule(parse, country, adapterName)
 				if err != nil {
 					return nil, fmt.Errorf("%s[%d] %q: %w", adapterName, idx, domain, err)
 				}
@@ -2025,7 +2031,7 @@ func parseDomain(domains []string, domainSetBuilder *trie.DomainSetBuilder, adap
 			subkeys = subkeys[1:]
 			subkeys = strings.Split(subkeys[0], ",")
 			for _, domainSetName := range subkeys {
-				matcher, err = parseDomainRuleSet(domainSetName, adapterName, ruleProviders, parsers...)
+				matcher, err = parseDomainRuleSet(domainSetName, adapterName, ruleProviders)
 				if err != nil {
 					return nil, fmt.Errorf("%s[%d] %q: %w", adapterName, idx, domain, err)
 				}
@@ -2048,7 +2054,7 @@ func parseDomain(domains []string, domainSetBuilder *trie.DomainSetBuilder, adap
 	return
 }
 
-func parseIPRuleSet(domainSetName string, adapterName string, ruleProviders map[string]P.RuleProvider, parsers ...RC.ParseRuleFunc) (C.IpMatcher, error) {
+func parseIPRuleSet(domainSetName string, adapterName string, ruleProviders map[string]P.RuleProvider) (C.IpMatcher, error) {
 	if rp, ok := ruleProviders[domainSetName]; !ok {
 		return nil, fmt.Errorf("not found rule-set: %s", domainSetName)
 	} else {
@@ -2060,13 +2066,10 @@ func parseIPRuleSet(domainSetName string, adapterName string, ruleProviders map[
 		default:
 		}
 	}
-	if len(parsers) == 1 {
-		return RP.NewBoundRuleSet(domainSetName, adapterName, false, true, ruleProviders[domainSetName])
-	}
 	return RP.NewRuleSet(domainSetName, adapterName, false, true)
 }
 
-func parseDomainRuleSet(domainSetName string, adapterName string, ruleProviders map[string]P.RuleProvider, parsers ...RC.ParseRuleFunc) (C.DomainMatcher, error) {
+func parseDomainRuleSet(domainSetName string, adapterName string, ruleProviders map[string]P.RuleProvider) (C.DomainMatcher, error) {
 	if rp, ok := ruleProviders[domainSetName]; !ok {
 		return nil, fmt.Errorf("not found rule-set: %s", domainSetName)
 	} else {
@@ -2077,9 +2080,6 @@ func parseDomainRuleSet(domainSetName string, adapterName string, ruleProviders 
 			log.Warnln("%s provider is %s, only matching it contain domain rule", rp.Name(), rp.Behavior())
 		default:
 		}
-	}
-	if len(parsers) == 1 {
-		return RP.NewBoundRuleSet(domainSetName, adapterName, false, true, ruleProviders[domainSetName])
 	}
 	return RP.NewRuleSet(domainSetName, adapterName, false, true)
 }

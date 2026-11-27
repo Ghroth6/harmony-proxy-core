@@ -93,7 +93,6 @@ type HTTPVehicle struct {
 	sizeLimit int64
 	inRead    func(response *http.Response)
 	provider  P.ProxyProvider
-	options   []mihomoHttp.Option
 }
 
 func (h *HTTPVehicle) Url() string {
@@ -120,14 +119,7 @@ func (h *HTTPVehicle) SetInRead(fn func(response *http.Response)) {
 	h.inRead = fn
 }
 
-// SetRequestOptions attaches the embedding owner's request accounting and
-// cleanup without replacing HTTP status, ETag or redirect semantics.
-func (h *HTTPVehicle) SetRequestOptions(options ...mihomoHttp.Option) { h.options = options }
-
 func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []byte, hash utils.HashType, err error) {
-	if err = ctx.Err(); err != nil {
-		return
-	}
 	ctx, cancel := context.WithTimeout(ctx, h.timeout)
 	defer cancel()
 	header := h.header
@@ -144,16 +136,19 @@ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []b
 			setIfNoneMatch = true
 		}
 	}
-	options := append([]mihomoHttp.Option{mihomoHttp.WithSpecialProxy(h.proxy), mihomoHttp.WithRequestObserver(observer(ctx))}, h.options...)
-	resp, err := mihomoHttp.HttpRequest(ctx, h.url, http.MethodGet, header, nil, options...)
+	resp, err := mihomoHttp.HttpRequest(ctx, h.url, http.MethodGet, header, nil, mihomoHttp.WithSpecialProxy(h.proxy))
 	if err != nil {
 		return
 	}
-	defer func() { err = errors.Join(err, resp.Body.Close()) }()
+	defer resp.Body.Close()
+
+	if h.inRead != nil {
+		h.inRead(resp)
+	}
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		if setIfNoneMatch && resp.StatusCode == http.StatusNotModified {
-			return nil, oldHash, h.commitResponse(ctx, resp, oldHash, false)
+			return nil, oldHash, nil
 		}
 		err = errors.New(resp.Status)
 		return
@@ -167,30 +162,14 @@ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []b
 		return
 	}
 	hash = utils.MakeHash(buf)
-	err = h.commitResponse(ctx, resp, hash, true)
-	return
-}
-
-func (h *HTTPVehicle) commitResponse(ctx context.Context, resp *http.Response, hash utils.HashType, updateETag bool) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	if etag {
+		cachefile.Cache().SetETagWithHash(h.url, cachefile.EtagWithHash{
+			Hash: hash,
+			ETag: resp.Header.Get("ETag"),
+			Time: time.Now(),
+		})
 	}
-	return Commit(ctx, func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if h.inRead != nil {
-			h.inRead(resp)
-		}
-		if etag && updateETag {
-			cachefile.Cache().SetETagWithHash(h.url, cachefile.EtagWithHash{
-				Hash: hash,
-				ETag: resp.Header.Get("ETag"),
-				Time: time.Now(),
-			})
-		}
-		return nil
-	})
+	return
 }
 
 func NewHTTPVehicle(url string, path string, proxy string, header http.Header, timeout time.Duration, sizeLimit int64) *HTTPVehicle {

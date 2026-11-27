@@ -3,25 +3,21 @@ package network
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"regexp"
 	"sync"
-	"time"
-	"unicode/utf8"
 
-	"github.com/metacubex/mihomo/component/forwarding"
 	"github.com/metacubex/mihomo/component/platformnetwork"
 	"github.com/metacubex/mihomo/component/resolver"
 	_ "github.com/metacubex/mihomo/dns"
 	"github.com/metacubex/mihomo/mobile/internal/jsonvalue"
+	"github.com/metacubex/mihomo/mobile/profile"
 	"github.com/metacubex/mihomo/mobile/validation"
 )
 
 const ContractVersion = 1
 const MaxInputBytes = validation.MaxInputBytes // signed C.int at the native ABI
-const MaxOutputBytes = 8 * 1024
 const MaxSafeInteger = 9007199254740991
 
 type Receipt struct {
@@ -32,21 +28,21 @@ type Receipt struct {
 	Code          string                  `json:"code"`
 	CoreIdentity  validation.CoreIdentity `json:"coreIdentity"`
 }
-type Controller struct{ busy func() bool }
 
-func NewController(busy func() bool) *Controller { return &Controller{busy: busy} }
+// The initial observation identifies the run throughout its later network changes.
+type Lease struct{ initialGeneration uint64 }
 
-var pathMu sync.Mutex
+var path struct {
+	sync.Mutex
+	owner *Lease
+}
 var operationPattern = regexp.MustCompile(`^[A-Za-z0-9:_-]{1,128}$`)
-
-// LockPath serializes a descriptor/runtime admission with a path transition.
-// Runtime admissions remain short; publication holds it through the old join.
-func LockPath() func() { pathMu.Lock(); return pathMu.Unlock }
 
 type submitted struct {
 	SchemaVersion int  `json:"schemaVersion"`
 	VPN           bool `json:"vpn"`
 	platformnetwork.Snapshot
+	OwnerGeneration uint64 `json:"ownerGeneration,omitempty"`
 }
 
 func fields(value json.RawMessage, required []string, optional ...string) bool {
@@ -71,30 +67,36 @@ func fields(value json.RawMessage, required []string, optional ...string) bool {
 	}
 	return true
 }
-func decode(input []byte) (platformnetwork.Snapshot, error) {
+func decode(input []byte) (submitted, error) {
 	invalid := errors.New("NETWORK_SNAPSHOT_INVALID")
-	if len(input) == 0 || len(input) > MaxInputBytes || !utf8.Valid(input) || jsonvalue.Validate(input) != nil || !fields(input, []string{"schemaVersion", "generation", "networkId", "vpn", "online", "dns", "interfaces"}) {
-		return platformnetwork.Snapshot{}, invalid
+	if len(input) == 0 || len(input) > MaxInputBytes || jsonvalue.Validate(input) != nil || !fields(input, []string{"schemaVersion", "generation", "networkId", "vpn", "online", "dns", "interfaces"}, "ownerGeneration") {
+		return submitted{}, invalid
 	}
 	var original map[string]json.RawMessage
 	_ = json.Unmarshal(input, &original)
+	if raw, exists := original["ownerGeneration"]; exists {
+		var owner uint64
+		if json.Unmarshal(raw, &owner) != nil || owner == 0 || owner > MaxSafeInteger {
+			return submitted{}, invalid
+		}
+	}
 	var interfaces []json.RawMessage
 	if json.Unmarshal(original["interfaces"], &interfaces) != nil {
-		return platformnetwork.Snapshot{}, invalid
+		return submitted{}, invalid
 	}
 	for _, raw := range interfaces {
 		if !fields(raw, []string{"name", "mtu", "up", "addresses", "routes"}, "index") {
-			return platformnetwork.Snapshot{}, invalid
+			return submitted{}, invalid
 		}
 		var iface map[string]json.RawMessage
 		_ = json.Unmarshal(raw, &iface)
 		var routes []json.RawMessage
 		if json.Unmarshal(iface["routes"], &routes) != nil {
-			return platformnetwork.Snapshot{}, invalid
+			return submitted{}, invalid
 		}
 		for _, route := range routes {
 			if !fields(route, []string{"destination"}, "gateway") {
-				return platformnetwork.Snapshot{}, invalid
+				return submitted{}, invalid
 			}
 		}
 	}
@@ -102,22 +104,24 @@ func decode(input []byte) (platformnetwork.Snapshot, error) {
 	decoder := json.NewDecoder(bytes.NewReader(input))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&value) != nil || value.SchemaVersion != 1 || value.VPN || value.Generation == 0 || value.Generation > MaxSafeInteger || value.NetworkID < 0 || value.NetworkID > MaxSafeInteger {
-		return platformnetwork.Snapshot{}, invalid
+		return submitted{}, invalid
 	}
 	for _, iface := range value.Interfaces {
 		if iface.Index > 0x7fffffff || iface.MTU > 65535 {
-			return platformnetwork.Snapshot{}, invalid
+			return submitted{}, invalid
 		}
 	}
 	validated, err := platformnetwork.Validate(value.Snapshot)
 	if err != nil {
-		return platformnetwork.Snapshot{}, invalid
+		return submitted{}, invalid
 	}
-	return validated, nil
+	value.Snapshot = validated
+	return value, nil
 }
 
-func (c *Controller) Submit(operationID string, input []byte) Receipt {
-	r := Receipt{SchemaVersion: 1, OperationID: operationID, Category: "invalid", Code: "NETWORK_SNAPSHOT_INVALID", CoreIdentity: validation.Identity()}
+func Submit(operationID string, input []byte) Receipt {
+	r := Receipt{SchemaVersion: 1, OperationID: operationID, Generation: requestedGeneration(input),
+		Category: "invalid", Code: "NETWORK_SNAPSHOT_INVALID", CoreIdentity: validation.Identity()}
 	if !operationPattern.MatchString(operationID) {
 		r.Code = "NETWORK_OPERATION_INVALID"
 		return r
@@ -127,56 +131,76 @@ func (c *Controller) Submit(operationID string, input []byte) Receipt {
 		return r
 	}
 	r.Generation = next.Generation
-	unlock := LockPath()
-	defer unlock()
-	if c.busy != nil && c.busy() {
+	path.Lock()
+	defer path.Unlock()
+	if next.OwnerGeneration != 0 && (path.owner == nil || path.owner.initialGeneration != next.OwnerGeneration) {
+		r.Category, r.Code = "stale", "NETWORK_OWNER_RETIRED"
+		return r
+	}
+	if path.owner != nil && next.OwnerGeneration == 0 {
 		r.Category = "busy"
 		r.Code = "NETWORK_RUNTIME_BUSY"
 		return r
 	}
-	previous, _ := platformnetwork.Current()
-	if next.Generation <= previous.Generation {
+	previous, _ := platformnetwork.Generation()
+	if next.Generation <= previous {
 		r.Category = "stale"
 		r.Code = "NETWORK_GENERATION_STALE"
 		return r
 	}
-	forwarding.EnableManagementNetwork()
-	forwarding.CancelManagementNetwork()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err = forwarding.WaitManagementNetwork(ctx); err != nil {
+	if !profile.EnterRuntime() {
 		r.Category = "failure"
-		r.Code = "NETWORK_EPOCH_CLEANUP"
+		r.Code = "NETWORK_PROCESS_ROLE"
 		return r
 	}
-	if err = platformnetwork.Publish(next); err != nil {
+	if err = platformnetwork.Publish(next.Snapshot); err != nil {
 		r.Category = "failure"
 		r.Code = "NETWORK_PUBLISH_FAILED"
 		return r
 	}
-	// After joining old requests, reset old connection/cache state synchronously.
+	// Resolver caches and in-flight queries are keyed to their snapshot. Clear
+	// the system resolver now so an idle transition also drops old entries.
 	resolver.SystemResolver.ResetConnection()
 	resolver.SystemResolver.ClearCache()
-	if next.Online {
-		if err = forwarding.ResumeManagementNetwork(); err != nil {
-			r.Category = "failure"
-			r.Code = "NETWORK_EPOCH_RESUME"
-			return r
-		}
-	}
 	r.Category = "published"
 	r.Code = ""
 	return r
 }
 
-// Accepted verifies actual core state, rather than echoing the requested epoch.
-func Accepted(generation uint64) (uint64, string) {
+func requestedGeneration(input []byte) uint64 {
+	var request struct {
+		Generation uint64 `json:"generation"`
+	}
+	if len(input) <= MaxInputBytes && json.Unmarshal(input, &request) == nil && request.Generation <= MaxSafeInteger {
+		return request.Generation
+	}
+	return 0
+}
+
+// Acquire reserves the initial observation. Only updates for this owner can
+// replace the network while it is in use.
+func Acquire(generation uint64) (*Lease, string) {
+	path.Lock()
+	defer path.Unlock()
 	current, enabled := platformnetwork.Current()
 	if generation == 0 || !enabled || current.Generation != generation {
-		return 0, "NETWORK_GENERATION_MISMATCH"
+		return nil, "NETWORK_GENERATION_MISMATCH"
 	}
 	if !current.Online {
-		return 0, "NETWORK_OFFLINE"
+		return nil, "NETWORK_OFFLINE"
 	}
-	return current.Generation, ""
+	if path.owner != nil {
+		return nil, "NETWORK_RUNTIME_BUSY"
+	}
+	lease := &Lease{initialGeneration: generation}
+	path.owner = lease
+	return lease, ""
+}
+
+func (l *Lease) Release() {
+	path.Lock()
+	defer path.Unlock()
+	if path.owner == l {
+		path.owner = nil
+	}
 }
