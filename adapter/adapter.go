@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/localtime"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
@@ -183,7 +184,7 @@ func (p *Proxy) URLTestWithResult(ctx context.Context, url string, expectedStatu
 			return
 		}
 		alive := err == nil
-		record := C.DelayHistory{Time: time.Now()}
+		record := C.DelayHistory{Time: localtime.At(time.Now())}
 		if alive {
 			record.Delay = result.Delay
 		}
