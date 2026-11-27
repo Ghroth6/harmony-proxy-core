@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/metacubex/mihomo/mobile/protection"
 	"github.com/metacubex/mihomo/mobile/vpntun"
 	"github.com/metacubex/mihomo/tunnel"
+	"github.com/metacubex/mipstack"
 )
 
 func TestFixedEasyTierUsesTheIndependentPrivatePeer(t *testing.T) {
@@ -88,12 +90,18 @@ func TestFixedEasyTierUsesTheIndependentPrivatePeer(t *testing.T) {
 	if requests.Load() != 1 {
 		t.Fatalf("private peer saw %d TCP requests", requests.Load())
 	}
-	unconfirmed := []byte(strings.Replace(string(input), "udp: false", "udp: true", 1))
-	if reload := engine.Reload(1, 1, unconfirmed); reload.Applied || reload.State != "running" ||
-		reload.Code != "PROFILE_EASYTIER_UDP_DEFERRED" {
-		t.Fatalf("unconfirmed UDP replacement changed the working TCP run: %+v", reload)
+	invalid := []byte(strings.Replace(string(input), "udp: false", "udp: false\n    unsupported-option: true", 1))
+	if reload := engine.Reload(1, 1, invalid); reload.Applied || reload.State != "running" || reload.Code != "PROFILE_ADAPTER_DEFERRED" {
+		t.Fatalf("invalid EasyTier replacement changed the running policy: %+v", reload)
 	}
+	queryProxy(t, "http", entry, fmt.Sprintf("http://%s:%d/retained", serverIP, tcpPort), "from EasyTier /retained")
+	enabled := []byte(strings.Replace(string(input), "udp: false", "udp: true", 1))
+	if reload := engine.Reload(1, 1, enabled); !reload.Applied || reload.State != "running" {
+		t.Fatalf("enable UDP on the ordinary run: %+v", reload)
+	}
+	echo := easyTierUDPEcho(t, ctx, server, netip.MustParseAddr(serverIP))
 	queryProxy(t, "http", entry, fmt.Sprintf("http://%s:%d/still-active", serverIP, tcpPort), "from EasyTier /still-active")
+	queryProtocolUDP(t, entry, echo)
 	runningProxy := tunnel.Proxies()["actual-et"]
 	if stopped := engine.Stop(1); stopped.State != "stopped" {
 		t.Fatalf("ordinary EasyTier did not stop: %+v", stopped)
@@ -103,7 +111,76 @@ func TestFixedEasyTierUsesTheIndependentPrivatePeer(t *testing.T) {
 		_ = conn.Close()
 		t.Fatal("retired EasyTier route resumed forwarding")
 	}
+	if packet, err := runningProxy.ListenPacketContext(ctx, metadata); err == nil {
+		_ = packet.Close()
+		t.Fatal("retired EasyTier route opened a new UDP socket")
+	}
 	assertPortReusable(t, entry)
+}
+
+// Consume the peer's TUN plane as a normal remote IP host. A second passive
+// EasyTier ListenPacket socket only accepts an already-established UDP flow.
+func easyTierUDPEcho(t *testing.T, ctx context.Context, server *corehost.Instance, address netip.Addr) string {
+	t.Helper()
+	stack, err := mipstack.New(mipstack.Config{LocalAddresses: []netip.Prefix{netip.PrefixFrom(address, 24)}, MTU: 1280})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = stack.Start(); err != nil {
+		stack.Close()
+		t.Fatal(err)
+	}
+	socket, err := stack.ListenUDP(ctx, "udp4", netip.AddrPortFrom(address, 4321))
+	if err != nil {
+		stack.Close()
+		t.Fatal(err)
+	}
+	peerCtx, stop := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	workers.Add(3)
+	go func() {
+		defer workers.Done()
+		for {
+			packet, err := server.ReceivePacket(peerCtx)
+			if err != nil {
+				return
+			}
+			if _, err = stack.Write([][]byte{packet}, 0); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer workers.Done()
+		buffer := [][]byte{make([]byte, 65535)}
+		sizes := make([]int, 1)
+		for {
+			count, err := stack.Read(buffer, sizes, 0)
+			if err != nil {
+				return
+			}
+			if count == 1 {
+				if err = server.SendPacket(peerCtx, buffer[0][:sizes[0]]); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		defer workers.Done()
+		var data [128]byte
+		n, source, err := socket.ReadFrom(data[:])
+		if err == nil {
+			_, _ = socket.WriteTo(append([]byte("echo "), data[:n]...), source)
+		}
+	}()
+	t.Cleanup(func() {
+		stop()
+		socket.Close()
+		stack.Close()
+		workers.Wait()
+	})
+	return socket.LocalAddr().String()
 }
 
 func waitForEasyTierTCP(t *testing.T, ctx context.Context, server *corehost.Instance) net.Listener {

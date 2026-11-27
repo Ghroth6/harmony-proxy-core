@@ -132,9 +132,6 @@ func proxyConstructorDeferral(proxies []map[string]any, scopedZeroTier bool) str
 				return "PROFILE_ZEROTIER_PLANET_UNAVAILABLE"
 			}
 		case "easytier":
-			if easyTierUDPRequested(proxy) {
-				return "PROFILE_EASYTIER_UDP_DEFERRED"
-			}
 			if !baseOutboundFields(proxy, "network-name", "network-secret", "hostname", "ipv4", "dhcp", "peers",
 				"listeners", "no-listener", "stun-servers", "stun-servers-v6", "disable-p2p", "enable-encryption", "accept-dns") {
 				return "PROFILE_ADAPTER_DEFERRED"
@@ -150,15 +147,6 @@ func proxyConstructorDeferral(proxies []map[string]any, scopedZeroTier bool) str
 		}
 	}
 	return ""
-}
-
-func easyTierUDPRequested(proxy map[string]any) bool {
-	for field, value := range proxy {
-		if strings.EqualFold(field, "udp") {
-			return value != false
-		}
-	}
-	return false
 }
 
 func textField(proxy map[string]any, name string) string {
