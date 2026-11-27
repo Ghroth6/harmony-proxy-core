@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -27,7 +28,7 @@ func RuntimeCode(err error) string {
 	if errors.As(err, &transfer) {
 		return transfer.code
 	}
-	for _, failure := range []error{ErrRead, ErrWrite, ErrFormat, ErrSource, ErrMatcher, ErrConsentStale} {
+	for _, failure := range []error{ErrRead, ErrWrite, ErrFormat, ErrSource, ErrMatcher, ErrConsentStale, ErrRunChanged, ErrSavedChanged, ErrMissing} {
 		if errors.Is(err, failure) {
 			return failure.Error()
 		}
@@ -52,6 +53,7 @@ type Scope struct {
 	root     string
 	settings Settings
 	loaded   map[Kind]Asset
+	leases   map[Kind]*os.File
 	data     *geodata.Prepared
 }
 
@@ -60,13 +62,18 @@ func NewScope(ctx context.Context, root string, settings Settings) (*Scope, erro
 	if err != nil {
 		return nil, ErrMatcher
 	}
-	return &Scope{ctx: ctx, root: root, settings: settings, loaded: make(map[Kind]Asset), data: data}, nil
+	return &Scope{ctx: ctx, root: root, settings: settings, loaded: make(map[Kind]Asset), leases: make(map[Kind]*os.File), data: data}, nil
 }
 
 func (s *Scope) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.data.Close()
+	err := s.data.Close()
+	for kind, lease := range s.leases {
+		err = errors.Join(err, lease.Close())
+		delete(s.leases, kind)
+	}
+	return err
 }
 
 func RuleKind(kind, payload string, dat bool) Kind {
@@ -160,6 +167,15 @@ func (s *Scope) acquire(kind Kind, selector string) error {
 	if err != nil {
 		return err
 	}
+	lease, err := store.lock(kind, "active", true, false)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if s.leases[kind] != lease {
+			lease.Close()
+		}
+	}()
 	acquire := func(ctx context.Context, source string) ([]byte, error) {
 		return store.fetchFirst(ctx, s.settings.Owner, kind, source)
 	}
@@ -184,6 +200,7 @@ func (s *Scope) acquire(kind Kind, selector string) error {
 		return err
 	}
 	s.loaded[kind] = asset
+	s.leases[kind] = lease
 	return nil
 }
 
@@ -191,6 +208,49 @@ type Adoption struct {
 	State string `json:"state"`
 	Code  string `json:"code"`
 	Asset Asset  `json:"asset"`
+}
+
+func (s *Scope) Restore(kind Kind, digest string) Adoption {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	receipt := Adoption{State: "failed", Asset: Asset{Kind: kind, Digest: digest}}
+	store, err := NewStore(s.root)
+	if err == nil {
+		if _, used := s.loaded[kind]; !used {
+			var removed Asset
+			removed, err = store.Restore(s.ctx, kind, digest)
+			if err == nil {
+				receipt.Asset = removed
+				receipt.State = "unused"
+				return receipt
+			}
+		} else {
+			var fallback Asset
+			_, err = store.restore(s.ctx, kind, digest, func(commit func() error) error {
+				asset, data, err := store.fallback(kind, s.settings.Sources[kind])
+				if err != nil {
+					return err
+				}
+				fallback = asset
+				err = s.data.ReplaceAfter(string(kind), data, commit)
+				if err != nil && RuntimeCode(err) == "" && s.ctx.Err() == nil {
+					return ErrMatcher
+				}
+				return err
+			})
+			if err == nil {
+				s.loaded[kind] = fallback
+				receipt.Asset = fallback
+				receipt.State = "applied"
+				return receipt
+			}
+		}
+	}
+	receipt.Code = RuntimeCode(err)
+	if s.ctx.Err() != nil {
+		receipt.Code = ErrRunChanged.Error()
+	}
+	return receipt
 }
 
 func (s *Scope) Adopt(kind Kind, digest string) Adoption {

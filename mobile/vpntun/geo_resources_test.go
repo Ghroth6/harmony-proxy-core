@@ -107,6 +107,16 @@ rules: ['GEOSITE,TEST,REJECT', 'MATCH,DIRECT']
 	if live := engine.Query(1); live.State != "running" || first.Load() != 1 || ignored.Load() != 0 {
 		t.Fatalf("adoption restarted or downloaded: %+v", live)
 	}
+	request.Action = "restore"
+	if result := engine.AdoptGeo(request); result.State != "applied" || result.Asset.Origin != "network" ||
+		result.Asset.Digest != georesource.Digest(baseline) {
+		t.Fatalf("live restore to exact configured source: %+v", result)
+	}
+	assertRejectedThroughHTTP(t, port, oldURL)
+	queryProxy(t, "http", port, newURL, "passed:"+strings.TrimPrefix(newURL, "http://"))
+	if live := engine.Query(1); live.State != "running" || first.Load() != 1 || ignored.Load() != 0 {
+		t.Fatalf("restoration restarted or downloaded: %+v", live)
+	}
 }
 
 func TestGeoFirstFetchConsentUsesActualStartAndReloadReceipts(t *testing.T) {

@@ -18,6 +18,7 @@ type runGeoResources struct {
 }
 
 type GeoAdoptRequest struct {
+	Action          string           `json:"action,omitempty"`
 	Generation      uint64           `json:"generation"`
 	ProfileRevision uint64           `json:"profileRevision"`
 	ConfigurationID string           `json:"configurationId"`
@@ -68,5 +69,12 @@ func (e *Engine) AdoptGeo(request GeoAdoptRequest) georesource.Adoption {
 		(e.transport != nil && e.transport.Err() != nil) {
 		return georesource.Adoption{State: "failed", Code: "GEO_RUN_CHANGED"}
 	}
-	return resources.scope.Adopt(request.Kind, request.Digest)
+	switch request.Action {
+	case "":
+		return resources.scope.Adopt(request.Kind, request.Digest)
+	case "restore":
+		return resources.scope.Restore(request.Kind, request.Digest)
+	default:
+		return georesource.Adoption{State: "failed", Code: georesource.ErrSource.Error()}
+	}
 }

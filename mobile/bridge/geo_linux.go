@@ -72,6 +72,13 @@ func cb_geo_file_v1(data *C.uint8_t, size C.uint32_t, command *C.uint8_t, comman
 		asset, err = store.Import(context.Background(), request.Kind, input)
 	case "seed":
 		asset, err = store.Seed(context.Background(), request.Kind, request.Source, request.Digest, input)
+	case "seed-fallback":
+		asset, err = store.SeedFallback(context.Background(), request.Kind, request.Source, request.Digest, input)
+	case "restore":
+		if size != 0 || request.Source != "" || request.Digest == "" {
+			return 1
+		}
+		asset, err = store.Restore(context.Background(), request.Kind, request.Digest)
 	case "current":
 		if size != 0 {
 			return 1

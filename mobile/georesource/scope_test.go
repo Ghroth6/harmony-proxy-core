@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"os/exec"
 	"sync/atomic"
 	"testing"
 
@@ -110,6 +112,137 @@ func TestFirstRequiredGeoFetchesOnlyMissingSourceAndCanReplaceTheRealMatcher(t *
 	if result := scope.Adopt(georesource.GeoSite, imported.Digest); result.Code != "GEO_SAVED_VERSION_CHANGED" {
 		t.Fatalf("old saved version was re-adopted: %+v", result)
 	}
+}
+
+func TestRestoreManualKeepsOtherKindsAndSwitchesOnlyAfterFallbackIsUsable(t *testing.T) {
+	root := t.TempDir()
+	store, err := georesource.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const source = "https://geo.example/site"
+	manual, err := store.Import(ctx, georesource.GeoSite, bytes.NewReader(siteData(t, "manual.example")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.Import(ctx, georesource.GeoIP, bytes.NewReader(ipData(t, "192.0.2.0")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := georesource.Settings{Loader: "standard", Matcher: "succinct", Sources: map[georesource.Kind]string{georesource.GeoSite: source}}
+	scope, err := georesource.NewScope(ctx, root, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scope.Close()
+	rule, err := georesource.Parser(scope, false)("GEOSITE", "TEST", "REJECT", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := func(host string) bool { ok, _ := rule.Match(&C.Metadata{Host: host}, C.RuleMatchHelper{}); return ok }
+	if _, err = store.Restore(ctx, georesource.GeoSite, manual.Digest); !errors.Is(err, georesource.ErrRunChanged) {
+		t.Fatalf("unconnected UI touched active matcher: %v", err)
+	}
+	if got := scope.Restore(georesource.GeoSite, manual.Digest); got.Code != georesource.ErrMissing.Error() || !match("manual.example") {
+		t.Fatalf("missing fallback: %+v", got)
+	}
+	bad, err := proto.Marshal(&router.GeoSiteList{Entry: []*router.GeoSite{{CountryCode: "OTHER", Domain: []*router.Domain{{Type: router.Domain_Domain, Value: "other.example"}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.SeedFallback(ctx, georesource.GeoSite, source, georesource.Digest(bad), bytes.NewReader(bad)); err != nil {
+		t.Fatal(err)
+	}
+	if got := scope.Restore(georesource.GeoSite, manual.Digest); got.Code != georesource.ErrMatcher.Error() || !match("manual.example") {
+		t.Fatalf("incompatible fallback: %+v", got)
+	}
+	good := siteData(t, "fallback.example")
+	fallback, err := store.SeedFallback(ctx, georesource.GeoSite, source, georesource.Digest(good), bytes.NewReader(good))
+	if err != nil || fallback.Origin != "package" {
+		t.Fatalf("hidden fallback: %+v %v", fallback, err)
+	}
+	if got := scope.Restore(georesource.GeoSite, georesource.Digest(nil)); got.Code != "GEO_SAVED_VERSION_CHANGED" {
+		t.Fatalf("stale remove: %+v", got)
+	}
+	if got := scope.Restore(georesource.GeoSite, manual.Digest); got.State != "applied" || got.Asset != fallback || !match("fallback.example") || match("manual.example") {
+		t.Fatalf("real matcher: %+v", got)
+	}
+	reopened, err := georesource.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := reopened.Current(georesource.GeoSite, source); err != nil || got != fallback {
+		t.Fatalf("reopen: %+v %v", got, err)
+	}
+	if got, _, err := reopened.Current(georesource.GeoIP, ""); err != nil || got != other {
+		t.Fatalf("other category changed: %+v %v", got, err)
+	}
+	if err := scope.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reopened.Restore(ctx, georesource.GeoSite, manual.Digest); !errors.Is(err, georesource.ErrMissing) {
+		t.Fatalf("repeat: %v", err)
+	}
+	if got, err := reopened.Restore(ctx, georesource.GeoIP, other.Digest); err != nil || got != other {
+		t.Fatalf("offline restore: %+v %v", got, err)
+	}
+}
+
+func TestFileRestoreConsultsTheLiveReaderInAnotherProcess(t *testing.T) {
+	const rootKey = "CLASHOH_TEST_GEO_LEASE_ROOT"
+	ctx := context.Background()
+	if root := os.Getenv(rootKey); root != "" {
+		store, err := georesource.NewStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = store.Restore(ctx, georesource.GeoSite, os.Getenv("CLASHOH_TEST_GEO_DIGEST"))
+		if os.Getenv("CLASHOH_TEST_GEO_BUSY") == "yes" {
+			if !errors.Is(err, georesource.ErrRunChanged) {
+				t.Fatalf("live storage was changed: %v", err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	root := t.TempDir()
+	store, err := georesource.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manual, err := store.Import(ctx, georesource.GeoSite, bytes.NewReader(siteData(t, "retained.example")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := georesource.NewScope(ctx, root, georesource.Settings{Loader: "standard", Matcher: "succinct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scope.Close()
+	if _, err = georesource.Parser(scope, false)("GEOSITE", "TEST", "DIRECT", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(rootKey, root)
+	t.Setenv("CLASHOH_TEST_GEO_DIGEST", manual.Digest)
+	check := func(busy string) {
+		t.Helper()
+		t.Setenv("CLASHOH_TEST_GEO_BUSY", busy)
+		cmd := exec.Command(testBin, "-test.run=^TestFileRestoreConsultsTheLiveReaderInAnotherProcess$")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("other process: %s: %v", output, err)
+		}
+	}
+	check("yes")
+	if err = scope.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check("no")
 }
 
 func TestGeoIPAndBothMMDBReadersConsumeSelectedContent(t *testing.T) {

@@ -192,6 +192,12 @@ func (p *Prepared) Close() error {
 // Replace validates all already-used groups against the new complete database
 // before switching readers. Rules keep their scoped getter and see the new data.
 func (p *Prepared) Replace(kind string, value []byte) error {
+	return p.ReplaceAfter(kind, value, nil)
+}
+
+// ReplaceAfter verifies the new readers against all live selectors, then
+// commits the associated storage operation before publishing the new matchers.
+func (p *Prepared) ReplaceAfter(kind string, value []byte, commit func() error) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -227,6 +233,12 @@ func (p *Prepared) Replace(kind string, value []byte) error {
 	}
 	if err != nil {
 		return err
+	}
+	if commit != nil {
+		if err := commit(); err != nil {
+			_ = next.Close()
+			return err
+		}
 	}
 	switch kind {
 	case "mmdb":

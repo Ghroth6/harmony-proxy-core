@@ -20,10 +20,12 @@ import (
 const MaxBytes = 1<<31 - 1
 
 var (
-	ErrRead    = errors.New("GEO_READ_FAILED")
-	ErrMissing = errors.New("GEO_MISSING")
-	ErrWrite   = errors.New("GEO_SAVE_FAILED")
-	ErrSource  = errors.New("GEO_SOURCE_INVALID")
+	ErrRead         = errors.New("GEO_READ_FAILED")
+	ErrMissing      = errors.New("GEO_MISSING")
+	ErrWrite        = errors.New("GEO_SAVE_FAILED")
+	ErrSource       = errors.New("GEO_SOURCE_INVALID")
+	ErrRunChanged   = errors.New("GEO_RUN_CHANGED")
+	ErrSavedChanged = errors.New("GEO_SAVED_VERSION_CHANGED")
 )
 
 type Asset struct {
@@ -78,6 +80,32 @@ func (s *Store) Seed(ctx context.Context, kind Kind, source, digest string, read
 	return s.save(ctx, kind, "package", source, digest, reader)
 }
 
+// SeedFallback prepares the default package while a manual import has priority.
+// Network data continues to take precedence over package data for the same source.
+func (s *Store) SeedFallback(ctx context.Context, kind Kind, source, digest string, reader io.Reader) (Asset, error) {
+	if !kind.valid() || !ValidSource(source) || len(digest) != len(Digest(nil)) {
+		return Asset{}, ErrSource
+	}
+	if asset, _, err := s.fallback(kind, source); err == nil && (asset.Origin == "network" || asset.Digest == digest) {
+		return asset, nil
+	} else if err != nil && !errors.Is(err, ErrMissing) {
+		return Asset{}, err
+	}
+	return s.save(ctx, kind, "package", source, digest, reader)
+}
+
+func (s *Store) fallback(kind Kind, source string) (Asset, []byte, error) {
+	if source == "" {
+		return Asset{}, nil, ErrMissing
+	}
+	for _, origin := range []string{"network", "package"} {
+		if asset, data, err := s.read(kind, origin, source); !errors.Is(err, ErrMissing) {
+			return asset, data, err
+		}
+	}
+	return Asset{}, nil, ErrMissing
+}
+
 // Current prefers a user import. Network and package records only satisfy
 // the exact source that produced them. An unreadable higher-priority record
 // is surfaced so the caller cannot silently switch sources.
@@ -85,17 +113,54 @@ func (s *Store) Current(kind Kind, source string) (Asset, []byte, error) {
 	if !kind.valid() {
 		return Asset{}, nil, ErrFormat
 	}
-	origins := []string{"manual"}
-	if source != "" {
-		origins = append(origins, "network", "package")
+	if asset, data, err := s.read(kind, "manual", ""); !errors.Is(err, ErrMissing) {
+		return asset, data, err
 	}
-	for _, origin := range origins {
-		asset, data, err := s.read(kind, origin, source)
-		if !errors.Is(err, ErrMissing) {
-			return asset, data, err
+	return s.fallback(kind, source)
+}
+
+// Restore is the file-only operation. No process may be using this category
+// while it is changed through this entry point.
+func (s *Store) Restore(ctx context.Context, kind Kind, digest string) (Asset, error) {
+	lease, err := s.lock(kind, "active", false, true)
+	if err != nil {
+		return Asset{}, err
+	}
+	defer lease.Close()
+	return s.restore(ctx, kind, digest, nil)
+}
+
+func (s *Store) restore(ctx context.Context, kind Kind, digest string, apply func(commit func() error) error) (Asset, error) {
+	write, err := s.lock(kind, "write", false, false)
+	if err != nil {
+		return Asset{}, err
+	}
+	defer write.Close()
+	if err = ctx.Err(); err != nil {
+		return Asset{}, err
+	}
+	asset, _, err := s.read(kind, "manual", "")
+	if err != nil {
+		return Asset{}, err
+	}
+	if asset.Digest != digest {
+		return Asset{}, ErrSavedChanged
+	}
+	commit := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		if err := os.Remove(s.file(kind, "manual", "")); err != nil {
+			return ErrWrite
+		}
+		return nil
 	}
-	return Asset{}, nil, ErrMissing
+	if apply != nil {
+		err = apply(commit)
+	} else {
+		err = commit()
+	}
+	return asset, err
 }
 
 func (s *Store) Acquire(ctx context.Context, kind Kind, source string, fetch func(context.Context, string) ([]byte, error),
@@ -167,6 +232,11 @@ func (s *Store) file(kind Kind, origin, source string) string {
 }
 
 func (s *Store) publish(ctx context.Context, kind Kind, origin, source string, data []byte) (Asset, error) {
+	write, err := s.lock(kind, "write", false, false)
+	if err != nil {
+		return Asset{}, err
+	}
+	defer write.Close()
 	asset := Asset{Kind: kind, Origin: origin, Digest: Digest(data), ByteLength: int64(len(data))}
 	header, err := json.Marshal(asset)
 	if err != nil {
