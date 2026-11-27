@@ -17,6 +17,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
+	"github.com/metacubex/mihomo/component/localtime"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
@@ -565,7 +566,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 				newLevel = "warn"
 			}
 			if err := json.NewEncoder(buf).Encode(LogStructured{
-				Time:    time.Now().Format(time.TimeOnly),
+				Time:    localtime.At(time.Now()).Format(time.TimeOnly),
 				Level:   newLevel,
 				Message: logM.Payload,
 				Fields:  []LogStructuredField{},

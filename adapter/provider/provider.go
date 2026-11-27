@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/yaml"
 	"github.com/metacubex/mihomo/component/age"
+	"github.com/metacubex/mihomo/component/localtime"
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
@@ -153,7 +154,7 @@ func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
 		Proxies:          pp.Proxies(),
 		TestUrl:          pp.healthCheck.url,
 		ExpectedStatus:   pp.healthCheck.expectedStatus.String(),
-		UpdatedAt:        pp.UpdatedAt(),
+		UpdatedAt:        localtime.At(pp.UpdatedAt()),
 		SubscriptionInfo: pp.subscriptionInfo,
 	})
 }
@@ -265,7 +266,7 @@ func (ip *inlineProvider) MarshalJSON() ([]byte, error) {
 		Proxies:        ip.Proxies(),
 		TestUrl:        ip.healthCheck.url,
 		ExpectedStatus: ip.healthCheck.expectedStatus.String(),
-		UpdatedAt:      ip.updateAt,
+		UpdatedAt:      localtime.At(ip.updateAt),
 	})
 }
 

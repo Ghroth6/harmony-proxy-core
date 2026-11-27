@@ -9,6 +9,7 @@ import (
 	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/localtime"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/gofrs/uuid/v5"
@@ -124,7 +125,7 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 		manager: manager,
 		TrackerInfo: &TrackerInfo{
 			UUID:          utils.NewUUIDV4(),
-			Start:         time.Now(),
+			Start:         localtime.At(time.Now()),
 			Metadata:      metadata,
 			Chain:         conn.Chains(),
 			ProviderChain: conn.ProviderChains(),
@@ -216,7 +217,7 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 		manager:    manager,
 		TrackerInfo: &TrackerInfo{
 			UUID:          utils.NewUUIDV4(),
-			Start:         time.Now(),
+			Start:         localtime.At(time.Now()),
 			Metadata:      metadata,
 			Chain:         conn.Chains(),
 			ProviderChain: conn.ProviderChains(),

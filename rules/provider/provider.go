@@ -12,6 +12,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/common/yaml"
+	"github.com/metacubex/mihomo/component/localtime"
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -124,7 +125,7 @@ func (rp *ruleSetProvider) MarshalJSON() ([]byte, error) {
 			Name:        rp.Fetcher.Name(),
 			RuleCount:   rp.Count(),
 			Type:        rp.Type().String(),
-			UpdatedAt:   rp.UpdatedAt(),
+			UpdatedAt:   localtime.At(rp.UpdatedAt()),
 			VehicleType: rp.VehicleType().String(),
 		})
 }
@@ -327,7 +328,7 @@ func (i *inlineProvider) MarshalJSON() ([]byte, error) {
 			RuleCount:   i.Count(),
 			Type:        i.Type().String(),
 			VehicleType: i.VehicleType().String(),
-			UpdatedAt:   i.updateAt,
+			UpdatedAt:   localtime.At(i.updateAt),
 			Payload:     i.payload,
 		})
 }

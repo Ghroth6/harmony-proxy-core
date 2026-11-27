@@ -55,3 +55,15 @@ The [age input ABI](include/cb_age.h) opens armor using an explicit identity for
 ## Run traffic
 
 The VPN bridge exports `cb_run_traffic_v1` for the currently owned generation. The result contains an optional sample of upload and download bytes from the upstream Mihomo tracker, including its DIRECT path, since the generation activated. The sample reports elapsed monotonic milliseconds from activation. Startup uses a read-only baseline and same-generation reload retains it. Unavailable runs, transitions and counter regressions provide an explicit code and omit the sample. The display computes bytes per second from two valid samples of the same run.
+
+## Device time zone
+
+On OHOS the core reads the current system zone ID through TimeService when
+projecting local timestamps. The structured controller log, core console logs,
+DNS cache expiry text, connection start, delay histories, provider updates and
+rule hit/miss times use that zone. A saved instant keeps its Unix time across a
+zone change. The bundled Go zone rules resolve offsets at that instant,
+including daylight-saving transitions. An unavailable or unrecognised zone
+uses UTC. This runs in either service process. Subscription work uses its own
+absolute deadlines and platform events. Third-party internals that read Go's
+process-wide time.Local continue to use Go's default zone.
