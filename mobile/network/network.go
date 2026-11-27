@@ -29,8 +29,8 @@ type Receipt struct {
 	CoreIdentity  validation.CoreIdentity `json:"coreIdentity"`
 }
 
-// A nonzero-sized lease has a distinct identity for each acquisition.
-type Lease struct{ _ byte }
+// The initial observation identifies the run throughout its later network changes.
+type Lease struct{ initialGeneration uint64 }
 
 var path struct {
 	sync.Mutex
@@ -42,6 +42,7 @@ type submitted struct {
 	SchemaVersion int  `json:"schemaVersion"`
 	VPN           bool `json:"vpn"`
 	platformnetwork.Snapshot
+	OwnerGeneration uint64 `json:"ownerGeneration,omitempty"`
 }
 
 func fields(value json.RawMessage, required []string, optional ...string) bool {
@@ -66,30 +67,36 @@ func fields(value json.RawMessage, required []string, optional ...string) bool {
 	}
 	return true
 }
-func decode(input []byte) (platformnetwork.Snapshot, error) {
+func decode(input []byte) (submitted, error) {
 	invalid := errors.New("NETWORK_SNAPSHOT_INVALID")
-	if len(input) == 0 || len(input) > MaxInputBytes || jsonvalue.Validate(input) != nil || !fields(input, []string{"schemaVersion", "generation", "networkId", "vpn", "online", "dns", "interfaces"}) {
-		return platformnetwork.Snapshot{}, invalid
+	if len(input) == 0 || len(input) > MaxInputBytes || jsonvalue.Validate(input) != nil || !fields(input, []string{"schemaVersion", "generation", "networkId", "vpn", "online", "dns", "interfaces"}, "ownerGeneration") {
+		return submitted{}, invalid
 	}
 	var original map[string]json.RawMessage
 	_ = json.Unmarshal(input, &original)
+	if raw, exists := original["ownerGeneration"]; exists {
+		var owner uint64
+		if json.Unmarshal(raw, &owner) != nil || owner == 0 || owner > MaxSafeInteger {
+			return submitted{}, invalid
+		}
+	}
 	var interfaces []json.RawMessage
 	if json.Unmarshal(original["interfaces"], &interfaces) != nil {
-		return platformnetwork.Snapshot{}, invalid
+		return submitted{}, invalid
 	}
 	for _, raw := range interfaces {
 		if !fields(raw, []string{"name", "mtu", "up", "addresses", "routes"}, "index") {
-			return platformnetwork.Snapshot{}, invalid
+			return submitted{}, invalid
 		}
 		var iface map[string]json.RawMessage
 		_ = json.Unmarshal(raw, &iface)
 		var routes []json.RawMessage
 		if json.Unmarshal(iface["routes"], &routes) != nil {
-			return platformnetwork.Snapshot{}, invalid
+			return submitted{}, invalid
 		}
 		for _, route := range routes {
 			if !fields(route, []string{"destination"}, "gateway") {
-				return platformnetwork.Snapshot{}, invalid
+				return submitted{}, invalid
 			}
 		}
 	}
@@ -97,18 +104,19 @@ func decode(input []byte) (platformnetwork.Snapshot, error) {
 	decoder := json.NewDecoder(bytes.NewReader(input))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&value) != nil || value.SchemaVersion != 1 || value.VPN || value.Generation == 0 || value.Generation > MaxSafeInteger || value.NetworkID < 0 || value.NetworkID > MaxSafeInteger {
-		return platformnetwork.Snapshot{}, invalid
+		return submitted{}, invalid
 	}
 	for _, iface := range value.Interfaces {
 		if iface.Index > 0x7fffffff || iface.MTU > 65535 {
-			return platformnetwork.Snapshot{}, invalid
+			return submitted{}, invalid
 		}
 	}
 	validated, err := platformnetwork.Validate(value.Snapshot)
 	if err != nil {
-		return platformnetwork.Snapshot{}, invalid
+		return submitted{}, invalid
 	}
-	return validated, nil
+	value.Snapshot = validated
+	return value, nil
 }
 
 func Submit(operationID string, input []byte) Receipt {
@@ -125,7 +133,11 @@ func Submit(operationID string, input []byte) Receipt {
 	r.Generation = next.Generation
 	path.Lock()
 	defer path.Unlock()
-	if path.owner != nil {
+	if next.OwnerGeneration != 0 && (path.owner == nil || path.owner.initialGeneration != next.OwnerGeneration) {
+		r.Category, r.Code = "stale", "NETWORK_OWNER_RETIRED"
+		return r
+	}
+	if path.owner != nil && next.OwnerGeneration == 0 {
 		r.Category = "busy"
 		r.Code = "NETWORK_RUNTIME_BUSY"
 		return r
@@ -141,7 +153,7 @@ func Submit(operationID string, input []byte) Receipt {
 		r.Code = "NETWORK_PROCESS_ROLE"
 		return r
 	}
-	if err = platformnetwork.Publish(next); err != nil {
+	if err = platformnetwork.Publish(next.Snapshot); err != nil {
 		r.Category = "failure"
 		r.Code = "NETWORK_PUBLISH_FAILED"
 		return r
@@ -165,8 +177,8 @@ func requestedGeneration(input []byte) uint64 {
 	return 0
 }
 
-// Acquire reserves a published online snapshot for a run. Replacement remains
-// unavailable until the owner confirms its run has released the lease.
+// Acquire reserves the initial observation. Only updates for this owner can
+// replace the network while it is in use.
 func Acquire(generation uint64) (*Lease, string) {
 	path.Lock()
 	defer path.Unlock()
@@ -180,7 +192,7 @@ func Acquire(generation uint64) (*Lease, string) {
 	if path.owner != nil {
 		return nil, "NETWORK_RUNTIME_BUSY"
 	}
-	lease := &Lease{}
+	lease := &Lease{initialGeneration: generation}
 	path.owner = lease
 	return lease, ""
 }
