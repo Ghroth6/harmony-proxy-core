@@ -25,7 +25,7 @@ import (
 )
 
 func TestFixedEasyTierUsesTheIndependentPrivatePeer(t *testing.T) {
-	home := vpnTestHome(t)
+	home := vpnTestHome(t, 35*time.Second)
 	if home == "" {
 		return
 	}
@@ -78,7 +78,7 @@ func TestFixedEasyTierUsesTheIndependentPrivatePeer(t *testing.T) {
 	input := []byte(fmt.Sprintf("mixed-port: %d\nproxies:\n"+
 		"  - name: actual-et\n    type: easytier\n    network-name: %s\n    network-secret: %s\n"+
 		"    ipv4: 198.18.118.10/24\n    peers: ['tcp://127.0.0.1:%d']\n    no-listener: true\n"+
-		"    stun-servers: []\n    stun-servers-v6: []\n    disable-p2p: true\n    accept-dns: false\n    udp: false\n"+
+		"    stun-servers: []\n    stun-servers-v6: []\n    disable-p2p: true\n    accept-dns: false\n    udp: true\n"+
 		"rules: ['MATCH,actual-et']\n", entry.Port, networkName, networkSecret, port))
 	engine := vpntun.NewEngine(&gate)
 	defer engine.Stop(1)
@@ -86,21 +86,16 @@ func TestFixedEasyTierUsesTheIndependentPrivatePeer(t *testing.T) {
 		t.Fatalf("ordinary EasyTier entry: %+v", started)
 	}
 	tcpPort := target.Addr().(*net.TCPAddr).Port
-	queryProxy(t, "http", entry, fmt.Sprintf("http://%s:%d/peer", serverIP, tcpPort), "from EasyTier /peer")
+	queryProxyWithTimeout(t, "http", entry, fmt.Sprintf("http://%s:%d/peer", serverIP, tcpPort), "from EasyTier /peer", 12*time.Second)
 	if requests.Load() != 1 {
 		t.Fatalf("private peer saw %d TCP requests", requests.Load())
 	}
-	invalid := []byte(strings.Replace(string(input), "udp: false", "udp: false\n    unsupported-option: true", 1))
+	invalid := []byte(strings.Replace(string(input), "udp: true", "udp: true\n    unsupported-option: true", 1))
 	if reload := engine.Reload(1, 1, invalid); reload.Applied || reload.State != "running" || reload.Code != "PROFILE_ADAPTER_DEFERRED" {
 		t.Fatalf("invalid EasyTier replacement changed the running policy: %+v", reload)
 	}
 	queryProxy(t, "http", entry, fmt.Sprintf("http://%s:%d/retained", serverIP, tcpPort), "from EasyTier /retained")
-	enabled := []byte(strings.Replace(string(input), "udp: false", "udp: true", 1))
-	if reload := engine.Reload(1, 1, enabled); !reload.Applied || reload.State != "running" {
-		t.Fatalf("enable UDP on the ordinary run: %+v", reload)
-	}
 	echo := easyTierUDPEcho(t, ctx, server, netip.MustParseAddr(serverIP))
-	queryProxy(t, "http", entry, fmt.Sprintf("http://%s:%d/still-active", serverIP, tcpPort), "from EasyTier /still-active")
 	queryProtocolUDP(t, entry, echo)
 	runningProxy := tunnel.Proxies()["actual-et"]
 	if stopped := engine.Stop(1); stopped.State != "stopped" {

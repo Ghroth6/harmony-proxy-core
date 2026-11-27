@@ -202,10 +202,15 @@ func TestPureProxyStopDuringUpstreamApplyReleasesTheListener(t *testing.T) {
 
 func queryProxy(t *testing.T, scheme string, address *net.TCPAddr, target, expected string) {
 	t.Helper()
+	queryProxyWithTimeout(t, scheme, address, target, expected, 3*time.Second)
+}
+
+func queryProxyWithTimeout(t *testing.T, scheme string, address *net.TCPAddr, target, expected string, timeout time.Duration) {
+	t.Helper()
 	via := &url.URL{Scheme: scheme, Host: address.String()}
 	transport := &http.Transport{Proxy: http.ProxyURL(via), DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	client := &http.Client{Transport: transport, Timeout: timeout}
 	response, err := client.Get(target)
 	if err != nil {
 		t.Fatal(err)
