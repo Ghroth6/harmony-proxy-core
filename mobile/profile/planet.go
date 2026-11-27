@@ -40,11 +40,8 @@ func BindZeroTierPlanets(raw *config.RawConfig, scope MaterialScope) string {
 		if err != nil {
 			return "PROFILE_ZEROTIER_NETWORK_INVALID"
 		}
-		if !zt.IsAdHocNetworkID(id) {
-			return "PROFILE_ZEROTIER_CONTROLLER_DEFERRED"
-		}
 		// The fixed public IPv6 ad-hoc format encodes an allowed port range.
-		if id&0xffffff != 0 || uint16(id>>40) > uint16(id>>24) {
+		if zt.IsAdHocNetworkID(id) && (id&0xffffff != 0 || uint16(id>>40) > uint16(id>>24)) {
 			return "PROFILE_ADAPTER_DEFERRED"
 		}
 		fallback := fields["tcp-fallback-mode"]

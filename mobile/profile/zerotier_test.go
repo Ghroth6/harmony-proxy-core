@@ -52,7 +52,8 @@ func TestOwnedZeroTierPlanetPreparesFromTheSelectedReferenceDirectory(t *testing
 		{"missing", strings.Replace(config, "planet/fixture.planet", "missing.planet", 1), id, "PROFILE_ZEROTIER_PLANET_UNAVAILABLE"},
 		{"corrupt", strings.Replace(config, "planet/fixture.planet", "corrupt.planet", 1), id, "PROFILE_ZEROTIER_PLANET_INVALID"},
 		{"default", strings.Replace(config, ", planet: planet/fixture.planet", "", 1), id, "PROFILE_ZEROTIER_PLANET_REQUIRED"},
-		{"controller", strings.Replace(config, "ff0000ffff000000", "0123456789abcdef", 1), id, "PROFILE_ZEROTIER_CONTROLLER_DEFERRED"},
+		{"controller", strings.Replace(config, "ff0000ffff000000", "0123456789abcdef", 1), id, ""},
+		{"invalid-ad-hoc-ports", strings.Replace(config, "ff0000ffff000000", "ffffff0000000000", 1), id, "PROFILE_ADAPTER_DEFERRED"},
 		{"public-relay", strings.Replace(config, "planet/fixture.planet", "planet/fixture.planet, tcp-fallback-mode: auto", 1), id, "PROFILE_ZEROTIER_TRANSPORT_DEFERRED"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
