@@ -66,8 +66,13 @@ func (e Error) MobileProtectionStatus() int32 { return e.Code }
 // changes are synchronized inside Gate; the engine's global hook is never reset.
 func (g *Gate) SocketControl(network, address string, conn syscall.RawConn) error {
 	g.mu.Lock()
-	generation := g.generation
+	generation, accepting := g.generation, g.accepting
 	g.mu.Unlock()
+	if accepting {
+		if err := checkDescriptorBudget(conn); err != nil {
+			return err
+		}
+	}
 	return g.socketControl(generation, network, address, conn)
 }
 
