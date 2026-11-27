@@ -78,6 +78,11 @@ func TestVPNICMPOrdinaryTargetUsesTheKernelEcho(t *testing.T) {
 		t.Skipf("host raw ICMP socket unavailable: %v", err)
 	}
 	_ = probe.Close()
+	verifyKernelEcho(t, dest, 1)
+}
+
+func verifyKernelEcho(t *testing.T, dest netip.Addr, minimumProtectRequests int32) {
+	t.Helper()
 	if vpnTestHome(t) == "" {
 		return
 	}
@@ -103,7 +108,7 @@ func TestVPNICMPOrdinaryTargetUsesTheKernelEcho(t *testing.T) {
 	source := netip.MustParseAddr("198.18.0.2")
 	device.input <- echoRequest(source, dest, 4)
 	ttl := echoReplyTTL(t, device, dest, 4)
-	if requests.Load() == 0 || ttl == requestTTL {
+	if requests.Load() < minimumProtectRequests || ttl == requestTTL {
 		t.Fatalf("reply was not confirmed through the protected kernel socket: TTL %d, requests %d", ttl, requests.Load())
 	}
 	if err = transport.Close(); err != nil {

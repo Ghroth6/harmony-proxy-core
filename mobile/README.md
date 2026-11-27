@@ -18,6 +18,8 @@ The fixed parser temporarily applies general settings, and some rule and DNS par
 
 ## System VPN start and stop
 
+The OHOS build stages the pinned sing-tun module for IPv4 ICMP. An unprivileged ping socket uses the kernel's implicit bind on connect after socket protection. Raw sockets and IPv6 keep the upstream explicit bind. The build receipt records both socket source hashes.
+
 The OHOS library exports the [VPN operation ABI](include/cb_vpn.h) and the [socket protection ABI](include/cb_protection.h). The application registers its protection callback for one generation before it supplies the effective configuration and a duplicated TUN fd. The core receives ownership of that duplicate on entry. The platform still owns the original fd. A rejected protection callback stops that physical socket before it connects or sends. The gate uses the upstream Mihomo socket hook for this path.
 
 Both VPN and pure proxy runs check descriptor pressure at the physical socket hook. OHOS briefly duplicates the socket and closes the duplicate. If duplication fails or the lowest available descriptor exceeds three quarters of the process soft limit, the new connection fails before the protection callback. A failed limit lookup uses 1024. Established connections stay open and each new socket checks the current limit again.

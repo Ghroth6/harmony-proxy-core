@@ -112,6 +112,7 @@ $env:CGO_LDFLAGS="--target=$compilerTarget --sysroot=$sysroot"
 # gate below rejects a compiler that accepts this flag but still emits IE TLS.
 $tlsArguments=@('-tlsmodegd')
 $buildTags='ohos foss with_gvisor cmfa no_fake_tcp'
+$icmpSocket = & (Join-Path $PSScriptRoot 'prepare-ohos-sing-tun.ps1') -Go $go -Stage $stage
 $linkerFlags="-X github.com/metacubex/mihomo/mobile/validation.SourceRevision=$revision -X github.com/metacubex/mihomo/constant.Version=$coreVersion"
 $arguments=@('build','-p=4','-buildvcs=false','-mod=mod')+$tlsArguments+@('-buildmode','c-shared','-tags',$buildTags,
   '-ldflags',$linkerFlags,
@@ -126,7 +127,7 @@ $embeddedCa=[ordered]@{
   architecture=$Architecture; goOs='linux'; goArch=$goArch; compilerTarget=$compilerTarget;
   applicationSourceRevision=$bridgeRevision; applicationBridgeTree=$bridgeTree; applicationBridge=$ApplicationBridge;
   embeddedCa=$embeddedCa; bundledGeoAssets=@();
-  arguments=$arguments; cflags=$env:CGO_CFLAGS; ldflags=$env:CGO_LDFLAGS; goVersion=$goVersion; buildCache=$buildCachePath;
+  arguments=$arguments; icmpSocket=$icmpSocket; cflags=$env:CGO_CFLAGS; ldflags=$env:CGO_LDFLAGS; goVersion=$goVersion; buildCache=$buildCachePath;
   sourceTreeRevisionAtCoreBuild=$goSourceTreeRevision; toolchainBuildRevision=$toolchainBuildRevision;
   toolchainBuildReceipt=$toolchainReceiptPath; toolchainBuildReceiptSha256=$toolchainReceiptHash; toolchainBuildReceiptCopy=$toolchainReceiptCopy; goSha256=$goHash; goToolSha256=$goTools;
   scope='Requested real OHOS core compilation; no successful artifact established yet' } |
@@ -183,7 +184,7 @@ if ($symbols -match '\bU\s+[^\s]+/[^\s]+$') { throw 'Core library contains unres
   buildCache=$buildCachePath; goFlags=$env:GOFLAGS; goMaxProcs=$env:GOMAXPROCS
   sdk=(Get-Content -LiteralPath (Join-Path $sdk 'oh-uni-package.json') -Raw | ConvertFrom-Json)
   arguments=$arguments; cflags=$env:CGO_CFLAGS; ldflags=$env:CGO_LDFLAGS
-  fakeTcpGoFiles=$fakeTcpSource.GoFiles
+  fakeTcpGoFiles=$fakeTcpSource.GoFiles; icmpSocket=$icmpSocket
   moduleSha256=(Get-FileHash -LiteralPath (Join-Path $stage 'go.mod') -Algorithm SHA256).Hash
   sumSha256=(Get-FileHash -LiteralPath (Join-Path $stage 'go.sum') -Algorithm SHA256).Hash
   moduleGraphSha256=(Get-FileHash -LiteralPath (Join-Path $stage 'modules.json') -Algorithm SHA256).Hash
