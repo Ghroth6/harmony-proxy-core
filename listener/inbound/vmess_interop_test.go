@@ -45,7 +45,11 @@ func vmessInteropV2RayBinary(t *testing.T) string {
 		t.Skip("go toolchain not found, skip real v2ray interop test")
 	}
 
-	root := filepath.Join(os.TempDir(), "mihomo-vmess-interop", vmessInteropV2RayRef)
+	cache := os.TempDir()
+	if fixed := os.Getenv("CLASHOH_WINDOWS_FIXTURE_BIN"); runtime.GOOS == "windows" && filepath.IsAbs(fixed) {
+		cache = fixed
+	}
+	root := filepath.Join(cache, "mihomo-vmess-interop", vmessInteropV2RayRef)
 	binDir := filepath.Join(root, "bin")
 	exe := ""
 	if runtime.GOOS == "windows" {

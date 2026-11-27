@@ -1,5 +1,13 @@
 # harmony-proxy-core：Mihomo 的 OHOS 适配分支
 
+Windows 联网测试由 PowerShell 7 从固定位置启动。同一 Go 包在不同工作副本、测试批次和重新编译后复用同一个 EXE 路径。仓库的宿主测试脚本已接入该入口。手动运行时可在核心仓根目录执行：
+
+```powershell
+./scripts/test-windows.ps1 -count=1 ./mobile/vpntun
+```
+
+已用 `go test -c` 构建的程序也可经 `./scripts/windows-test-exec.ps1 <EXE> <测试参数>` 启动。长时间运行的独立对端可在 EXE 前指定固定的 `--role easytier-peer`，使它与同包的短测试各自占用一个位置。启动器读取当前仓共用的 Git 配置项 `clashoh.windowsHostBin` 作为根目录，未配置时使用 `%LOCALAPPDATA%/clashoh/host-bin/windows`。编译缓存及每次运行的日志继续按各自入口保存。
+
 移动端导出、支持范围、配置准备与运行生命周期见 [mobile/README.md](mobile/README.md)。核心独立复核候选并管理自身资源；宿主测试和 ARM64 编译不能代替应用的系统 VPN、真实代理请求与停止验收。
 
 本仓直接派生自 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)，维护 OHOS 所需的运行资源生命周期、连接观察与平台网络快照适配。以下合同已经宿主测试；原生库交付与设备验收状态以协调仓为准。

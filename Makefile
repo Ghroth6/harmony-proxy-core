@@ -192,8 +192,14 @@ all-arch: $(PLATFORM_LIST) $(WINDOWS_ARCH_LIST)
 
 releases: $(gz_releases) $(zip_releases)
 
+ifeq ($(OS),Windows_NT)
+HOST_TEST = pwsh -NoProfile -File ./scripts/test-windows.ps1
+else
+HOST_TEST = go test
+endif
+
 vet:
-	go test ./...
+	$(HOST_TEST) ./...
 
 lint:
 	golangci-lint run ./...

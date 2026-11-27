@@ -1,9 +1,15 @@
+ifeq ($(OS),Windows_NT)
+HOST_TEST = pwsh -NoProfile -File ../scripts/test-windows.ps1
+else
+HOST_TEST = go test
+endif
+
 lint:
 	GOOS=darwin golangci-lint run ./...
 	GOOS=linux golangci-lint run ./...
 
 test:
-	go test -p 1 -v ./...
+	$(HOST_TEST) -p 1 -v ./...
 
 benchmark:
-	go test -benchmem -run=^$$ -bench .
+	$(HOST_TEST) -benchmem -run=^$$ -bench .
