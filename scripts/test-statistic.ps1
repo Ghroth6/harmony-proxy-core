@@ -1,6 +1,7 @@
 param([string]$ModuleCache)
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'windows-test-command.ps1')
 $core = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $go = (Get-Command go -CommandType Application).Source
 $version = & $go version
@@ -25,6 +26,7 @@ replace github.com/metacubex/mihomo => ../../..
 $hashes = [ordered]@{}
 $files = @(Get-ChildItem -LiteralPath (Join-Path $core 'tunnel/statistic') -File -Filter '*.go')
 $files += Get-Item -LiteralPath (Join-Path $core 'go.mod'), (Join-Path $core 'go.sum'), $PSCommandPath
+$files += Get-Item -LiteralPath (Join-Path $PSScriptRoot 'windows-test-command.ps1'), (Join-Path $PSScriptRoot 'windows-test-exec.ps1')
 foreach ($file in $files) {
   $relative = [IO.Path]::GetRelativePath($core, $file.FullName).Replace('\', '/')
   $hashes[$relative] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
@@ -38,11 +40,13 @@ $env:CGO_ENABLED = '0'
 $env:GOPATH = Join-Path $core 'local/cache/go-host'
 $env:GOMODCACHE = [IO.Path]::GetFullPath($ModuleCache)
 $env:GOCACHE = Join-Path $core 'local/cache/go-host-cache'
+$windowsExec = Get-WindowsTestExecArgument
 [ordered]@{
   core=$head; go=$version; source_sha256=$hashes; module_cache=$env:GOMODCACHE
+  windows_exec=$windowsExec
   scope='Host statistic package tests; not OHOS or device validation; race detector not enabled'
 } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $stage 'inputs.json') -Encoding utf8NoBOM
-& $go -C $stage test -mod=mod -count=1 -timeout=90s -v github.com/metacubex/mihomo/tunnel/statistic 2>&1 |
+& $go -C $stage test $windowsExec -mod=mod -count=1 -timeout=90s -v github.com/metacubex/mihomo/tunnel/statistic 2>&1 |
   Tee-Object -FilePath (Join-Path $stage 'test.log')
 $result = $LASTEXITCODE
 [ordered]@{exit_code=$result; scope='Host statistic package'; log='test.log'} |

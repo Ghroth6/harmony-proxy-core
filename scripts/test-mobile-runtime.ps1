@@ -5,6 +5,7 @@ param(
   [string]$BuildCache
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'windows-test-command.ps1')
 $core = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $revision = git -C $core rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Cannot identify core source' }
@@ -37,7 +38,7 @@ if ($HostSupplementCache) {
   }
 }
 Copy-Item -LiteralPath (Join-Path $core 'go.sum') -Destination (Join-Path $stage 'go.sum')
-$files = @(git -C $core -c core.quotePath=false ls-files -- '*.go' '*.h' 'go.mod' 'go.sum' 'mobile/README.md' 'scripts/test-mobile-runtime.ps1')
+$files = @(git -C $core -c core.quotePath=false ls-files -- '*.go' '*.h' 'go.mod' 'go.sum' 'mobile/README.md' 'scripts/test-mobile-runtime.ps1' 'scripts/windows-test-command.ps1' 'scripts/windows-test-exec.ps1')
 $hashes = [ordered]@{}
 foreach ($file in $files) { $hashes[$file] = (Get-FileHash -LiteralPath (Join-Path $core $file) -Algorithm SHA256).Hash }
 $env:GOENV='off'; $env:GOTOOLCHAIN='local'; $env:GOOS='windows'; $env:GOARCH='amd64'; $env:CGO_ENABLED='0'
@@ -46,7 +47,8 @@ $env:GOPATH=Join-Path $core 'local/cache/go-host'; $env:GOCACHE=Join-Path $core 
 if ($BuildCache) { $env:GOCACHE=[IO.Path]::GetFullPath($BuildCache) }
 $env:GOPROXY='off'; $env:GOSUMDB='off'
 $packages = @('ntp/ntp', 'mobile/observation', 'mobile/runtime', 'mobile/policy', 'mobile/policy/contract', 'mobile/logging', 'mobile/network', 'mobile/validation', 'mobile/protection', 'component/fakeip', 'component/platformnetwork', 'component/dialer', 'component/forwarding', 'transport/tuic/common', 'transport/tuic', 'dns', 'tunnel', 'config', 'hub/executor', 'tunnel/statistic')
-$arguments = @('test', '-p=2', '-mod=mod', '-count=1', '-timeout=90s', '-tags', 'with_gvisor', '-json') + @($packages | ForEach-Object { 'github.com/metacubex/mihomo/' + $_ })
+$windowsExec = Get-WindowsTestExecArgument
+$arguments = @('test', $windowsExec, '-p=2', '-mod=mod', '-count=1', '-timeout=90s', '-tags', 'with_gvisor', '-json') + @($packages | ForEach-Object { 'github.com/metacubex/mihomo/' + $_ })
 [ordered]@{sourceRevision=$revision; goVersion=$version; moduleCache=$env:GOMODCACHE; hostSupplementCache=$HostSupplementCache; arguments=$arguments; sourceSha256=$hashes; scope='Windows CGO=0, real gVisor and engine with injected descriptor syscall boundary; no race detector or target TUN execution'} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $stage 'inputs.json') -Encoding utf8NoBOM
 & $go -C $stage @arguments *> (Join-Path $stage 'tests.jsonl')
 $testExit = $LASTEXITCODE

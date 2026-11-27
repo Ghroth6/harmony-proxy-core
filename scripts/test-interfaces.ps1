@@ -2,6 +2,7 @@
 param([string]$ModuleCache, [string]$HostSupplementCache, [string]$BuildCache)
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'windows-test-command.ps1')
 $core = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $go = (Get-Command go -CommandType Application).Source
 $version = & $go version
@@ -58,7 +59,7 @@ if ($HostSupplementCache) {
 
 # Include all tracked core Go sources, covering the selected packages and their
 # internal dependencies, notably constant.Connection and outbound constructors.
-$files = @(git -C $core -c core.quotePath=false ls-files -- '*.go' 'go.mod' 'go.sum' 'README.md' 'scripts/test-interfaces.ps1')
+$files = @(git -C $core -c core.quotePath=false ls-files -- '*.go' 'go.mod' 'go.sum' 'README.md' 'scripts/test-interfaces.ps1' 'scripts/windows-test-command.ps1' 'scripts/windows-test-exec.ps1')
 if ($LASTEXITCODE -ne 0 -or $files.Count -eq 0) { throw 'Cannot enumerate tracked source inputs' }
 $hashes = [ordered]@{}
 foreach ($name in $files) {
@@ -78,10 +79,11 @@ if ($BuildCache) { $env:GOCACHE=[IO.Path]::GetFullPath($BuildCache) }
 # of fetching modules or contacting a checksum service during validation.
 $env:GOPROXY = 'off'
 $env:GOSUMDB = 'off'
-$hostArguments = @('test', '-p=2', '-mod=mod', '-count=1', '-timeout=90s', '-json') + $imports
-$listenerArguments = @('test', '-mod=mod', '-count=1', '-timeout=90s', '-json', '-run', '^TestListenerLifecycle') + $listenerImports
+$windowsExec = Get-WindowsTestExecArgument
+$hostArguments = @('test', $windowsExec, '-p=2', '-mod=mod', '-count=1', '-timeout=90s', '-json') + $imports
+$listenerArguments = @('test', $windowsExec, '-mod=mod', '-count=1', '-timeout=90s', '-json', '-run', '^TestListenerLifecycle') + $listenerImports
 $ohosArguments = @(
-  'test', '-mod=mod', '-count=1', '-timeout=90s', '-json', '-tags', 'ohos',
+  'test', $windowsExec, '-mod=mod', '-count=1', '-timeout=90s', '-json', '-tags', 'ohos',
   '-run', '^TestOHOSBeforeFirstSnapshot$', 'github.com/metacubex/mihomo/dns'
 )
 [ordered]@{
