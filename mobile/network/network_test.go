@@ -92,7 +92,29 @@ func TestVpnLeaseUsesTheActuallyPublishedSnapshot(t *testing.T) {
 	if numeric == nil || code != "" {
 		t.Fatalf("online numeric route unnecessarily required DNS: %v %s", numeric, code)
 	}
+	offlineUpdate := []byte(`{"schemaVersion":1,"generation":4,"ownerGeneration":3,"networkId":0,"vpn":false,"online":false,"dns":[],"interfaces":[]}`)
+	if receipt := network.Submit("loss", offlineUpdate); receipt.Category != "published" {
+		t.Fatalf("live loss of the active network: %+v", receipt)
+	}
+	if response, err := resolver.SystemResolver.LookupIPv4(ctx, host); err == nil || len(response) != 0 || queries.Load() != 1 {
+		t.Fatalf("offline lookup reached an old resolver: %v %v, %d queries", response, err, queries.Load())
+	}
+	update := func(owner, next int) []byte {
+		return []byte(fmt.Sprintf(`{"ownerGeneration":%d,%s`, owner, input(next, withDNS)[1:]))
+	}
+	if receipt := network.Submit("retired", update(2, 5)); receipt.Category != "stale" {
+		t.Fatalf("retired owner published a new network: %+v", receipt)
+	}
+	if receipt := network.Submit("restored", update(3, 5)); receipt.Category != "published" {
+		t.Fatalf("active run could not recover its DNS: %+v", receipt)
+	}
+	if answer, err := resolver.SystemResolver.LookupIPv4(ctx, host); err != nil || len(answer) != 1 || queries.Load() != 2 {
+		t.Fatalf("restored query did not reach the resolver: %v %v, %d queries", answer, err, queries.Load())
+	}
 	numeric.Release()
+	if receipt := network.Submit("after-stop", update(3, 6)); receipt.Category != "stale" {
+		t.Fatalf("retired callback replaced the network after stop: %+v", receipt)
+	}
 }
 
 func dnsFixture(t *testing.T) (string, *atomic.Int32) {
