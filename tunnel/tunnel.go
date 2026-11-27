@@ -577,7 +577,16 @@ func handleTCPConn(connCtx C.ConnContext) {
 	var peekBytes []byte
 	var peekLen int
 
-	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
+	dialTimeout := C.DefaultTCPTimeout
+	for route := proxy; route != nil; route = route.Unwrap(dialMetadata, false) {
+		if route.Type() == C.EasyTier {
+			if startup := route.ProxyInfo().InitialDialTimeout; startup > dialTimeout {
+				dialTimeout = startup
+			}
+			break
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 	defer cancel()
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)

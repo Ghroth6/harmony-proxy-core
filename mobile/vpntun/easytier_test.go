@@ -36,7 +36,8 @@ func TestFixedEasyTierUsesTheIndependentPrivatePeer(t *testing.T) {
 		t.Fatalf("install fixed socket hook: %d", code)
 	}
 	publishTestNetwork(t, 1)
-	sockets := &easyTierLoopbackSockets{}
+	allowHandshake := make(chan struct{})
+	sockets := &easyTierLoopbackSockets{allowHandshake: allowHandshake}
 	peer, err := corehost.New(ctx, corehost.Options{Platform: platform.Services{Sockets: sockets}})
 	if err != nil {
 		t.Fatal(err)
@@ -79,16 +80,22 @@ func TestFixedEasyTierUsesTheIndependentPrivatePeer(t *testing.T) {
 		"  - name: actual-et\n    type: easytier\n    network-name: %s\n    network-secret: %s\n"+
 		"    ipv4: 198.18.118.10/24\n    peers: ['tcp://127.0.0.1:%d']\n    no-listener: true\n"+
 		"    stun-servers: []\n    stun-servers-v6: []\n    disable-p2p: true\n    accept-dns: false\n    udp: true\n"+
-		"rules: ['MATCH,actual-et']\n", entry.Port, networkName, networkSecret, port))
+		"proxy-groups: [{name: selected, type: select, proxies: [actual-et]}]\nrules: ['MATCH,selected']\n", entry.Port, networkName, networkSecret, port))
 	engine := vpntun.NewEngine(&gate)
 	defer engine.Stop(1)
 	if started := engine.StartProxy(1, input, vpntun.ProxyOptions{Home: home, NetworkGeneration: 1}); started.State != "running" {
 		t.Fatalf("ordinary EasyTier entry: %+v", started)
 	}
 	tcpPort := target.Addr().(*net.TCPAddr).Port
-	queryProxyWithTimeout(t, "http", entry, fmt.Sprintf("http://%s:%d/peer", serverIP, tcpPort), "from EasyTier /peer", 12*time.Second)
+	// A newly selected overlay can take longer than a normal TCP dial to join.
+	// Issue one request while the first physical handshake is still pending.
+	time.AfterFunc(C.DefaultTCPTimeout+time.Second, func() { close(allowHandshake) })
+	queryProxyWithTimeout(t, "socks5", entry, fmt.Sprintf("http://%s:%d/peer", serverIP, tcpPort), "from EasyTier /peer", 20*time.Second)
 	if requests.Load() != 1 {
 		t.Fatalf("private peer saw %d TCP requests", requests.Load())
+	}
+	if tunnel.Proxies()["actual-et"].ProxyInfo().InitialDialTimeout != 0 {
+		t.Fatal("established overlay still extends the ordinary TCP timeout")
 	}
 	invalid := []byte(strings.Replace(string(input), "udp: true", "udp: true\n    unsupported-option: true", 1))
 	if reload := engine.Reload(1, 1, invalid); reload.Applied || reload.State != "running" || reload.Code != "PROFILE_ADAPTER_DEFERRED" {
@@ -197,7 +204,21 @@ func waitForEasyTierTCP(t *testing.T, ctx context.Context, server *corehost.Inst
 
 type easyTierLoopbackSockets struct {
 	netstd.SocketFactory
-	port atomic.Int32
+	port           atomic.Int32
+	allowHandshake <-chan struct{}
+}
+
+type delayedEasyTierListener struct {
+	net.Listener
+	ready <-chan struct{}
+}
+
+func (l *delayedEasyTierListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		<-l.ready
+	}
+	return conn, err
 }
 
 func (p *easyTierLoopbackSockets) ConnectTCP(ctx context.Context, options platform.TCPConnectOptions) (net.Conn, error) {
@@ -228,6 +249,9 @@ func (p *easyTierLoopbackSockets) ListenTCP(ctx context.Context, options platfor
 	listener, err := p.SocketFactory.ListenTCP(ctx, options)
 	if err == nil {
 		p.port.Store(int32(listener.Addr().(*net.TCPAddr).Port))
+		if p.allowHandshake != nil {
+			return &delayedEasyTierListener{Listener: listener, ready: p.allowHandshake}, nil
+		}
 	}
 	return listener, err
 }
