@@ -242,5 +242,24 @@ func TestOfflinePrivateController(t *testing.T) {
 	}
 	physical.Close()
 	post(ctl+client.Address().String(), `{"authorized":false}`)
-	t.Log("authorized managed address 10.78.98.2 reached the official peer by TCP and UDP, ordinary stop released entry and member was deauthorized")
+	member, err = do("GET", ctl+client.Address().String(), "")
+	if err != nil || member["authorized"] != false {
+		t.Fatalf("controller did not revoke the previously authorized member: %v", err)
+	}
+	if s := engine.StartProxy(3, raw, options); s.State != "running" {
+		t.Fatalf("restart with previously authorized state: %+v", s)
+	}
+	defer engine.Stop(3)
+	resp, err = denied.Get("http://10.78.98.1:4320/after-revocation")
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil || seen.Load() != 1 {
+		t.Fatal("revoked member reached the origin using its old managed state")
+	}
+	if stopped := engine.Stop(3); stopped.State != "stopped" {
+		t.Fatalf("stop revoked run: %+v", stopped)
+	}
+	assertPortReusable(t, entry)
+	t.Log("authorized member reached the official peer by TCP and UDP; after deauthorization its fresh request on the same persistent state was refused")
 }
