@@ -305,6 +305,7 @@ func (e *Engine) Stop(generation uint64) Snapshot {
 
 func (e *Engine) stopLocked(code string) Snapshot {
 	e.sessionMode = nil
+	e.nodeGraph.retire()
 	e.nodeGraph = nil
 	if attempt := e.startup.Load(); attempt != nil {
 		attempt.state.Store(startCancelled)

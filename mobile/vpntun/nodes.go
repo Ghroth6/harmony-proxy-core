@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/adapter/provider"
@@ -84,6 +85,8 @@ type NodeProvider struct {
 type runNodes struct {
 	configurationID string
 	config          *config.Config
+	mu              sync.Mutex
+	pending         map[string]string
 	restoration     string
 }
 
@@ -117,7 +120,10 @@ func (e *Engine) restoreNodePreferences() map[string]string {
 					continue
 				}
 				if !ready {
-					graph.restoration = "restore-pending"
+					if graph.pending == nil {
+						graph.pending = make(map[string]string)
+					}
+					graph.pending[name] = member
 					continue
 				}
 			}
@@ -132,9 +138,92 @@ func (e *Engine) restoreNodePreferences() map[string]string {
 }
 
 func (e *Engine) pruneNodePreferences(pruned map[string]string) {
-	if pruned != nil && e.nodeStore.Write(e.home, e.nodeGraph.configurationID, pruned) != nil {
-		e.nodeGraph.restoration = "restore-failed"
+	graph := e.nodeGraph
+	if pruned != nil && e.nodeStore.Write(e.home, graph.configurationID, pruned) != nil {
+		graph.restoration = "restore-failed"
 	}
+	if len(graph.pending) == 0 {
+		return
+	}
+	// Every update path publishes through the same provider. Bind to this
+	// graph after startup commits, then check again for a racing publication.
+	home, store := e.home, e.nodeStore
+	refresh := func() { graph.resolvePending(home, store) }
+	graph.mu.Lock()
+	graph.observeMembers(refresh)
+	graph.mu.Unlock()
+	refresh()
+}
+func (g *runNodes) observeMembers(callback func()) {
+	for _, source := range g.config.Providers {
+		if set, ok := source.(*provider.ProxySetProvider); ok {
+			set.SetMembersChanged(callback)
+		}
+	}
+}
+
+// Called with g.mu held. Only unresolved saved names are considered.
+func (g *runNodes) takeReadySelections() map[string]string {
+	var missing map[string]string
+	for name, member := range g.pending {
+		group := g.config.Proxies[name].Adapter().(*outboundgroup.Selector)
+		ready := providersReady(group.Providers())
+		if listedNode(group, member) && group.Set(member) == nil {
+			delete(g.pending, name)
+		} else if ready {
+			if missing == nil {
+				missing = make(map[string]string)
+			}
+			missing[name] = member
+			delete(g.pending, name)
+		}
+	}
+	if len(g.pending) == 0 {
+		g.observeMembers(nil)
+	}
+	return missing
+}
+
+func (g *runNodes) resolvePending(home string, store NodePreferenceStore) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.pending) == 0 {
+		return
+	}
+	missing := g.takeReadySelections()
+	if len(missing) == 0 {
+		return
+	}
+	saved, err := store.Read(home, g.configurationID)
+	if err == nil {
+		for name, expected := range missing {
+			if saved[name] == expected {
+				delete(saved, name)
+			}
+		}
+		err = store.Write(home, g.configurationID, saved)
+	}
+	if err != nil {
+		g.restoration = "restore-failed"
+	}
+}
+
+func (g *runNodes) retire() {
+	if g != nil {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.pending = nil
+		g.observeMembers(nil)
+	}
+}
+
+func (g *runNodes) persistence() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.pending) != 0 && g.restoration != "restore-failed" {
+		return "restore-pending"
+	}
+	return g.restoration
 }
 
 func listedNode(group *outboundgroup.Selector, member string) bool {
@@ -170,7 +259,7 @@ func (e *Engine) Nodes(request NodeRequest) NodeReply {
 		return out
 	}
 	out.StoreSelected = e.nodeStore != nil
-	out.Persistence = graph.restoration
+	out.Persistence = graph.persistence()
 	switch request.Action {
 	case "query":
 	case "select":
@@ -215,20 +304,26 @@ func (e *Engine) selectNode(graph *runNodes, request NodeRequest, out *NodeReply
 	// Capture only already tracked connections while this is still the old
 	// selection. A newly established connection may already use the new choice.
 	related := trackedGroupConnections(request.Group)
+	graph.mu.Lock()
 	changed, err := selector.SetIfChanged(request.Member)
 	if err != nil {
+		graph.mu.Unlock()
 		out.Code = "NODES_MEMBER_MISSING"
 		return
 	}
 	out.Selected, out.Changed = true, changed
-	if !changed {
+	_, wasPending := graph.pending[request.Group]
+	if !changed && !wasPending {
+		graph.mu.Unlock()
 		return
 	}
-	for _, conn := range related {
-		if conn.Close() != nil {
-			out.CloseFailed++
-		} else {
-			out.Closed++
+	if wasPending {
+		if !changed {
+			selector.ForceSet(request.Member)
+		}
+		delete(graph.pending, request.Group)
+		if len(graph.pending) == 0 {
+			graph.observeMembers(nil)
 		}
 	}
 	out.Persistence = "session"
@@ -242,6 +337,16 @@ func (e *Engine) selectNode(graph *runNodes, request NodeRequest, out *NodeReply
 			saved[request.Group] = request.Member
 			if e.nodeStore.Write(e.home, graph.configurationID, saved) == nil {
 				out.Persistence = "saved"
+			}
+		}
+	}
+	graph.mu.Unlock()
+	if changed {
+		for _, conn := range related {
+			if conn.Close() != nil {
+				out.CloseFailed++
+			} else {
+				out.Closed++
 			}
 		}
 	}

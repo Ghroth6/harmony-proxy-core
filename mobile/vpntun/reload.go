@@ -80,6 +80,7 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	}
 	e.requests.stop()
 	e.health.stop()
+	e.nodeGraph.retire()
 	e.closeErr = errors.Join(e.closeErr, e.releaseRuleResources())
 	e.closeErr = errors.Join(e.closeErr, e.releaseGeoResources())
 	e.cancelProxyResources()

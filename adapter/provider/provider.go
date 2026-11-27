@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
@@ -144,6 +145,24 @@ type proxySetProvider struct {
 	baseProvider
 	*resource.Fetcher[[]C.Proxy]
 	subscriptionInfo *SubscriptionInfo
+	onMembersChanged atomic.Pointer[func()]
+}
+
+// SetMembersChanged registers the owner of this provider's live selections.
+// Publication invokes it after releasing the proxy list lock.
+func (pp *proxySetProvider) SetMembersChanged(callback func()) {
+	if callback == nil {
+		pp.onMembersChanged.Store(nil)
+		return
+	}
+	pp.onMembersChanged.Store(&callback)
+}
+
+func (pp *proxySetProvider) publishProxies(proxies []C.Proxy) {
+	pp.setProxies(proxies)
+	if callback := pp.onMembersChanged.Load(); callback != nil {
+		(*callback)()
+	}
 }
 
 func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
@@ -227,7 +246,7 @@ func NewProxySetProvider(name string, interval time.Duration, payload []map[stri
 		hc.setProxies(proxies)
 	}
 
-	fetcher := resource.NewFetcher[[]C.Proxy](name, interval, vehicle, nil, parser, pd.setProxies)
+	fetcher := resource.NewFetcher[[]C.Proxy](name, interval, vehicle, nil, parser, pd.publishProxies)
 	pd.Fetcher = fetcher
 	if httpVehicle, ok := vehicle.(*resource.HTTPVehicle); ok {
 		httpVehicle.SetInRead(func(resp *http.Response) {
