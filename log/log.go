@@ -3,10 +3,8 @@ package log
 import (
 	"fmt"
 	"os"
-	"time"
 
 	"github.com/metacubex/mihomo/common/observable"
-	"github.com/metacubex/mihomo/component/localtime"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -61,7 +59,7 @@ func Debugln(format string, v ...any) {
 }
 
 func Fatalln(format string, v ...any) {
-	log.WithTime(localtime.At(time.Now())).Fatalf(format, v...)
+	log.Fatalf(format, v...)
 }
 
 func Subscribe() observable.Subscription[Event] {
@@ -86,16 +84,15 @@ func print(data Event) {
 		return
 	}
 
-	entry := log.WithTime(localtime.At(time.Now()))
 	switch data.LogLevel {
 	case INFO:
-		entry.Infoln(data.Payload)
+		log.Infoln(data.Payload)
 	case WARNING:
-		entry.Warnln(data.Payload)
+		log.Warnln(data.Payload)
 	case ERROR:
-		entry.Errorln(data.Payload)
+		log.Errorln(data.Payload)
 	case DEBUG:
-		entry.Debugln(data.Payload)
+		log.Debugln(data.Payload)
 	}
 }
 
