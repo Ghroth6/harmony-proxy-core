@@ -468,7 +468,7 @@ func (e *EasyTier) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.C
 	}
 	address := net.JoinHostPort(ip.String(), fmt.Sprintf("%d", metadata.DstPort))
 	conn, err := instance.Dial(ctx, "tcp4", address)
-	if errors.Is(err, syscall.ENETUNREACH) && e.ProxyInfo().InitialDialTimeout > 0 {
+	if errors.Is(err, syscall.ENETUNREACH) && e.InitialDialTimeout() > 0 {
 		// StateRunning means the WASM guest started. An overlay route may only
 		// appear after its first physical handshake and route advertisement.
 		join, cancel := context.WithTimeout(ctx, easyTierInitialDialTimeout)
@@ -539,13 +539,16 @@ func (e *EasyTier) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
 func (e *EasyTier) ProxyInfo() C.ProxyInfo {
 	info := e.Base.ProxyInfo()
 	info.DialerProxy = e.option.DialerProxy
-	e.mu.Lock()
-	if !e.streamReady {
-		// The first stream starts the guest and joins its peer network.
-		info.InitialDialTimeout = easyTierInitialDialTimeout
-	}
-	e.mu.Unlock()
 	return info
+}
+
+func (e *EasyTier) InitialDialTimeout() time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.streamReady {
+		return 0
+	}
+	return easyTierInitialDialTimeout
 }
 
 func (e *EasyTier) IsL3Protocol(*C.Metadata) bool {

@@ -121,9 +121,6 @@ type ProxyInfo struct {
 	RoutingMark  int
 	ProviderName string
 	DialerProxy  string
-
-	// InitialDialTimeout includes any protocol startup before the first stream.
-	InitialDialTimeout time.Duration `json:"-"`
 }
 
 type ProxyAdapter interface {

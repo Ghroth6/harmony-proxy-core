@@ -580,7 +580,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 	dialTimeout := C.DefaultTCPTimeout
 	for route := proxy; route != nil; route = route.Unwrap(dialMetadata, false) {
 		if route.Type() == C.EasyTier {
-			if startup := route.ProxyInfo().InitialDialTimeout; startup > dialTimeout {
+			if startup := C.InitialDialTimeout(route.Adapter()); startup > dialTimeout {
 				dialTimeout = startup
 			}
 			break

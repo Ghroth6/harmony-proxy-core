@@ -94,7 +94,7 @@ func TestFixedEasyTierUsesTheIndependentPrivatePeer(t *testing.T) {
 	if requests.Load() != 1 {
 		t.Fatalf("private peer saw %d TCP requests", requests.Load())
 	}
-	if tunnel.Proxies()["actual-et"].ProxyInfo().InitialDialTimeout != 0 {
+	if C.InitialDialTimeout(tunnel.Proxies()["actual-et"].Adapter()) != 0 {
 		t.Fatal("established overlay still extends the ordinary TCP timeout")
 	}
 	invalid := []byte(strings.Replace(string(input), "udp: true", "udp: true\n    unsupported-option: true", 1))
