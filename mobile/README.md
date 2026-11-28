@@ -1,6 +1,6 @@
 # Clashoh core library
 
-The mobile library builds from fixed [Mihomo 3f27ef39](https://github.com/MetaCubeX/mihomo/commit/3f27ef39f8c96bbfbc8b0b9bb10f5c9ef60149d8) for the [clashoh application](https://github.com/Ghroth6/clashbox-meta). The first slice exposes build identity and the existing Mihomo format check. A successful decode reports incomplete validation. Effective configuration preparation, platform callbacks and runtime control have separate contracts.
+The mobile library builds from fixed [Mihomo v1.19.34](https://github.com/MetaCubeX/mihomo/commit/0455d0d28c4526937380505153e65a843d8612e8) for the [clashoh application](https://github.com/Ghroth6/clashbox-meta). The first slice exposes build identity and the existing Mihomo format check. A successful decode reports incomplete validation. Effective configuration preparation, platform callbacks and runtime control have separate contracts.
 
 The C ABI exports `cb_abi_version_v1`, `cb_core_identity_v1`, `cb_validate_v1` and `cb_free_v1`. Identity and validation accept output pointers and return a status and an allocated UTF-8 JSON buffer. The caller releases the buffer with `cb_free_v1`. Build identity includes `version` from Mihomo, the actual core build commit, the fixed upstream commit, the name and the ABI version. The build stamps a version label based on the fixed upstream alpha revision. The format receipt preserves its existing identity fields and validation limits.
 

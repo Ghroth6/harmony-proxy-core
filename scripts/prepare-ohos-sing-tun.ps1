@@ -8,7 +8,7 @@ $moduleName = 'github.com/metacubex/sing-tun'
 $dependencyJson = & $Go -C $Stage list -mod=mod -m -json $moduleName
 if ($LASTEXITCODE) { throw 'Cannot resolve the ICMP transport dependency' }
 $dependency = $dependencyJson | ConvertFrom-Json
-if ($dependency.Version -cne 'v0.4.28' -or $dependency.Replace) {
+if ($dependency.Version -cne 'v0.4.29' -or $dependency.Replace) {
   throw 'Review the OHOS ICMP adaptation for the selected sing-tun dependency'
 }
 $source = Join-Path $dependency.Dir 'ping/socket_unix.go'
