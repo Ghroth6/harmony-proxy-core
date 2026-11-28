@@ -151,6 +151,8 @@ func (r *Resolver) ResolveECH(ctx context.Context, host string) ([]byte, error) 
 	return nil, errors.New("no ECH config found in DNS records")
 }
 
+type networkEpochKey struct{}
+
 type networkEpoch struct {
 	generation uint64
 	managed    bool
@@ -217,7 +219,11 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, key strin
 		if !epoch.current() {
 			return &D.Msg{MsgHdr: D.MsgHdr{Opcode: retryMax}}, errDNSNetworkChanged
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
+		base := context.Background()
+		if epoch.managed {
+			base = context.WithValue(base, networkEpochKey{}, epoch)
+		}
+		ctx, cancel := context.WithTimeout(base, resolver.DefaultDNSTimeout)
 		defer cancel()
 		cache := false
 

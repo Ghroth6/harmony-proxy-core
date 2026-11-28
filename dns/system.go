@@ -36,8 +36,12 @@ type systemClient struct {
 
 var ErrNoSystemDNS = errors.New("platform network has no system DNS")
 
-func (c *systemClient) getDnsClients() ([]dnsClient, error) {
+func (c *systemClient) getDnsClients(ctx context.Context) ([]dnsClient, error) {
 	generation, online, endpoints, managed := platformnetwork.DNS()
+	// A queued exchange must select endpoints from the snapshot that admitted it.
+	if expected, ok := ctx.Value(networkEpochKey{}).(networkEpoch); ok && (!managed || generation != expected.generation) {
+		return nil, errDNSNetworkChanged
+	}
 	if !managed {
 		return c.getNativeDnsClients()
 	}
@@ -69,7 +73,7 @@ func (c *systemClient) getDnsClients() ([]dnsClient, error) {
 }
 
 func (c *systemClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
-	dnsClients, err := c.getDnsClients()
+	dnsClients, err := c.getDnsClients(ctx)
 	_, managed := platformnetwork.Generation()
 	if len(dnsClients) == 0 && len(c.defaultNS) > 0 && !managed {
 		dnsClients = c.defaultNS
@@ -84,7 +88,7 @@ func (c *systemClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Ms
 
 // Address implements dnsClient
 func (c *systemClient) Address() string {
-	dnsClients, _ := c.getDnsClients()
+	dnsClients, _ := c.getDnsClients(context.Background())
 	isDefault := ""
 	_, managed := platformnetwork.Generation()
 	if len(dnsClients) == 0 && len(c.defaultNS) > 0 && !managed {
