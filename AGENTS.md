@@ -1,6 +1,6 @@
 # 官方 Mihomo fork 的 OHOS 适配源码
 
-本仓承担 clashoh 的 Mihomo 派生后端，工程检出目录仍为 clashbox。开始先读本仓 README，再按 docs/agents/domain.md 定位所属应用与设计仓并读取其当前状态与相关设计。任务归属与代码远端不同，见下方 Agent skills。
+本仓承担 clashoh 的 Mihomo 派生后端，工程检出目录仍为 clashbox。开始先读本仓 README，再按 docs/agents/domain.md 定位所属应用与设计仓并读取相关设计。任务归属与代码远端不同，见下方 Agent skills。
 
 实施、审查或报告完成前，读取所属 meta 的 `docs/engineering/process.md`「实施、审查与完成」，核对本次依据、范围和证据；委派审查也适用。独立副本按 [docs/agents/domain.md](docs/agents/domain.md#所属工程文档) 定位 meta，不依赖固定相邻路径。
 
