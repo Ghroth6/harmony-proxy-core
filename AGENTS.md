@@ -2,7 +2,7 @@
 
 本仓承担 clashoh 的 Mihomo 派生后端，工程检出目录仍为 clashbox。开始先读本仓 README，再按 docs/agents/domain.md 定位应用仓；跨仓调用从应用侧接口与核心导出核对。任务归属与代码远端不同，见下方 Agent skills。
 
-实施、审查或报告完成前，读取所属 meta 的 `docs/engineering/process.md`「实施、审查与完成」，核对本次依据、范围和证据；委派审查也适用。独立副本按 [docs/agents/domain.md](docs/agents/domain.md#所属工程文档) 定位 meta，不依赖固定相邻路径。
+实施、审查（含委派）、报告结果或编写维护文档时，遵循[应用仓 AGENTS.md 的工程约定](../../meta/AGENTS.md#工程约定)。独立 clone 或 worktree 按[所属工程文档](docs/agents/domain.md#所属工程文档)定位应用仓，再读同一节。
 
 默认 Windows 本地；Python 由 uv 管理。核心导出与构建先读 mobile/README.md，应用集成环境见所属应用仓 app/ENVIRONMENT.md。旧协调仓实验工具已退出当前树，查历史时从其 docs/reference/README.md 进入。源码、构建和验证在当前指定工作副本内进行；同仓并行使用独立工作副本并保留已有未提交修改。
 
