@@ -4,7 +4,7 @@
 
 实施、审查（含委派）、报告结果或编写维护文档时，遵循[应用仓 AGENTS.md 的工程约定](../../meta/AGENTS.md#工程约定)。独立 clone 或 worktree 按[所属工程文档](docs/agents/domain.md#所属工程文档)定位应用仓，再读同一节。
 
-默认 Windows 本地；Python 由 uv 管理。核心导出与构建先读 mobile/README.md，应用集成环境见所属应用仓 app/ENVIRONMENT.md。旧协调仓实验工具已退出当前树，查历史时从其 docs/reference/README.md 进入。源码、构建和验证在当前指定工作副本内进行；同仓并行使用独立工作副本并保留已有未提交修改。
+默认 Windows 本地；Python 由 uv 管理。核心导出与构建先读 mobile/README.md，应用集成环境见所属应用仓 app/ENVIRONMENT.md。源码、构建和验证在当前指定工作副本内进行；同仓并行使用独立工作副本并保留已有未提交修改。
 
 公共工作空间和共享设备操作遵循工作空间根规则。独立 clone 缺少该入口时，先取得对应规则再进行公共变更、手机、VPN 或主机网络操作；常规源码检查可继续。
 
