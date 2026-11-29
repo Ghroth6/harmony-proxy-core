@@ -1,10 +1,10 @@
 # 官方 Mihomo fork 的 OHOS 适配源码
 
-本仓承担 clashoh 的 Mihomo 派生后端，工程检出目录仍为 clashbox。开始先读本仓 README，再按 docs/agents/domain.md 定位应用仓；跨仓调用从应用侧接口与核心导出核对。任务归属与代码远端不同，见下方 Agent skills。
+本仓承担 clashoh 的 Mihomo 派生后端，标准工作空间检出到 `projects/clashbox/core`。开始先读本仓 README，再按 docs/agents/domain.md 定位应用仓；跨仓调用从应用侧接口与核心导出核对。任务归属与代码远端不同，见下方 Agent skills。
 
-实施、审查（含委派）、报告结果或编写维护文档时，遵循[应用仓 AGENTS.md 的工程约定](../../meta/AGENTS.md#工程约定)。独立 clone 或 worktree 按[所属工程文档](docs/agents/domain.md#所属工程文档)定位应用仓，再读同一节。
+实施、审查（含委派）、报告结果或编写维护文档时，遵循[应用仓 AGENTS.md 的工程约定](../app/AGENTS.md#工程约定)。独立 clone 或 worktree 按[所属工程文档](docs/agents/domain.md#所属工程文档)定位应用仓，再读同一节。
 
-默认 Windows 本地；Python 由 uv 管理。核心导出与构建先读 mobile/README.md，应用集成环境见所属应用仓 app/ENVIRONMENT.md。源码、构建和验证在当前指定工作副本内进行；同仓并行使用独立工作副本并保留已有未提交修改。
+默认 Windows 本地；Python 由 uv 管理。核心导出与构建先读 mobile/README.md，应用集成环境见[应用仓的 ENVIRONMENT.md](../app/ENVIRONMENT.md)。源码、构建和验证在当前指定工作副本内进行；同仓并行使用独立工作副本并保留已有未提交修改。
 
 公共工作空间和共享设备操作遵循工作空间根规则。独立 clone 缺少该入口时，先取得对应规则再进行公共变更、手机、VPN 或主机网络操作；常规源码检查可继续。
 
