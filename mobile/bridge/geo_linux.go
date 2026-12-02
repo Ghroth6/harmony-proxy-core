@@ -35,6 +35,11 @@ type geoFileReceipt struct {
 	Asset *georesource.Asset `json:"asset,omitempty"`
 }
 
+type geoObservationsReceipt struct {
+	Code         string                            `json:"code"`
+	Observations []georesource.RedirectObservation `json:"observations,omitempty"`
+}
+
 type geoConsentReceipt struct {
 	Code       string                  `json:"code"`
 	Challenges []georesource.Challenge `json:"challenges,omitempty"`
@@ -56,9 +61,12 @@ func cb_geo_file_v1(data *C.uint8_t, size C.uint32_t, command *C.uint8_t, comman
 	if err != nil {
 		return writeReceipt(geoFileReceipt{Code: georesource.ErrWrite.Error()}, output, outputSize)
 	}
-	if request.Action == "pending" || request.Action == "decide" {
+	if request.Action == "pending" || request.Action == "decide" || request.Action == "observe-redirects" || request.Action == "grant-redirect" {
 		if size != 0 || request.Kind != "" || request.Source != "" || request.Digest != "" {
 			return 1
+		}
+		if request.Action == "observe-redirects" || request.Action == "grant-redirect" {
+			return writeReceipt(geoObservations(store, request), output, outputSize)
 		}
 		return writeReceipt(geoConsent(store, request), output, outputSize)
 	}
@@ -95,6 +103,21 @@ func cb_geo_file_v1(data *C.uint8_t, size C.uint32_t, command *C.uint8_t, comman
 		return writeReceipt(geoFileReceipt{Code: code}, output, outputSize)
 	}
 	return writeReceipt(geoFileReceipt{Asset: &asset}, output, outputSize)
+}
+
+func geoObservations(store *georesource.Store, request geoFileRequest) geoObservationsReceipt {
+	if request.Action == "observe-redirects" {
+		if request.ID != "" || request.Choice != "" {
+			return geoObservationsReceipt{Code: georesource.ErrConsentStale.Error()}
+		}
+		rows, err := store.Redirects(request.Owner)
+		return geoObservationsReceipt{Code: georesource.RuntimeCode(err), Observations: rows}
+	}
+	row, err := store.ChangeGrant(request.Owner, request.ID, request.Choice)
+	if err != nil {
+		return geoObservationsReceipt{Code: georesource.RuntimeCode(err)}
+	}
+	return geoObservationsReceipt{Observations: []georesource.RedirectObservation{row}}
 }
 
 func geoConsent(store *georesource.Store, request geoFileRequest) geoConsentReceipt {

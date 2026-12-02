@@ -99,8 +99,12 @@ func TestGeoFirstFetchReopensExactConsentAndStopsChangedTransitions(t *testing.T
 		t.Fatalf("the exact once grant did not enter one real transfer: %v", err)
 	}
 	blocked(source, 1)
-	if _, err := store.Decide(owner, pending().ID, remember); err != nil {
-		t.Fatal(err)
+	facts, err := store.Redirects(owner)
+	if err != nil || len(facts) != 1 || !facts[0].Missing || facts[0].Grant != "once" || facts[0].SingleUseAvailable {
+		t.Fatalf("the application needs the actual consumed permit and missing asset: %+v %v", facts, err)
+	}
+	if next, err := store.ChangeGrant(owner, pending().ID, remember); err != nil || next.Grant != remember || !next.Missing {
+		t.Fatalf("grant receipt: %+v %v", next, err)
 	}
 	for range [2]int{} {
 		if _, err := acquire(source); georesource.RuntimeCode(err) != "GEO_HTTP_RESPONSE_ERROR" {
