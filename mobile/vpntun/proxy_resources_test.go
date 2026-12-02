@@ -97,24 +97,24 @@ rules: ['MATCH,Pick']
 		t.Fatalf("start: %+v", started)
 	}
 	defer engine.Stop(1)
-	request := vpntun.ProxyResourceRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: configurationID, Action: "list"}
-	list := func() map[string]vpntun.ProxyResourceItem {
+	request := vpntun.ProviderResourceRequest{Category: "proxy", RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: configurationID}, Action: "list"}
+	list := func() map[string]vpntun.ProviderResourceItem {
 		t.Helper()
-		result := engine.ProxyResources(request)
-		if result.Code != "" || len(result.Items) != 3 {
+		result := engine.ProviderResources(request)
+		if result.Category != "proxy" || result.Code != "" || len(result.Items) != 3 {
 			t.Fatalf("list: %+v", result)
 		}
-		items := make(map[string]vpntun.ProxyResourceItem, len(result.Items))
+		items := make(map[string]vpntun.ProviderResourceItem, len(result.Items))
 		for _, item := range result.Items {
 			items[item.Name] = item
 		}
 		return items
 	}
-	update := func(name string, expected string) vpntun.ProxyResourceItem {
+	update := func(name string, expected string) vpntun.ProviderResourceItem {
 		t.Helper()
 		update := request
 		update.Action, update.Name = "update", name
-		result := engine.ProxyResources(update)
+		result := engine.ProviderResources(update)
 		if result.Code != expected || len(result.Items) != 1 {
 			t.Fatalf("update %s: %+v", name, result)
 		}
@@ -129,7 +129,7 @@ rules: ['MATCH,Pick']
 	if immutable.Version != initial["constant"].Version {
 		t.Fatalf("inline update mutated members: %+v", immutable)
 	}
-	nodes := vpntun.NodeRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: configurationID, Action: "query"}
+	nodes := vpntun.NodeRequest{RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: configurationID}, Action: "query"}
 	groups := engine.Nodes(nodes)
 	if groups.Code != "" || len(groups.Groups) != 1 {
 		t.Fatalf("nodes before select: %+v", groups)
@@ -164,7 +164,7 @@ rules: ['MATCH,Pick']
 	if result := update("remote", ""); result.State != "updated" || result.Version == old.Version {
 		t.Fatalf("renamed list not adopted: %+v", result)
 	}
-	if live := engine.Nodes(nodes); live.Code != "" || live.Groups[0].Now != "DIRECT" {
+	if live := engine.Nodes(nodes); live.Code != "" || live.Groups[0].Now != "DIRECT" || live.Groups[0].Revision == groups.Groups[0].Revision {
 		t.Fatalf("live core did not fall back after member removal: %+v", live)
 	}
 	queryProxy(t, "http", entry, target.URL+"/fallback", "received /fallback")
@@ -206,7 +206,7 @@ rules: ['MATCH,Pick']
 	if reloaded := engine.Reload(2, 1, []byte(alternate)); !reloaded.Applied {
 		t.Fatalf("change source: %+v", reloaded)
 	}
-	if stale := engine.ProxyResources(request); stale.Code != "RESOURCE_RUN_CHANGED" || len(stale.Items) != 0 {
+	if stale := engine.ProviderResources(request); stale.Code != "RESOURCE_RUN_CHANGED" || len(stale.Items) != 0 {
 		t.Fatalf("old revision accessed the replacement: %+v", stale)
 	}
 	request.ProfileRevision = 2
@@ -251,8 +251,8 @@ rules: ['MATCH,DIRECT']
 		t.Fatalf("start: %s/%s", state.State, state.Code)
 	}
 	defer engine.Stop(1)
-	receipt := engine.ProxyResources(vpntun.ProxyResourceRequest{
-		Generation: 1, ProfileRevision: 1, ConfigurationID: "provider-keys", Action: "list",
+	receipt := engine.ProviderResources(vpntun.ProviderResourceRequest{Category: "proxy",
+		RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: "provider-keys"}, Action: "list",
 	})
 	if receipt.Code != "" || len(receipt.Items) != 2 || receipt.Items[0].Name != "scoped" ||
 		receipt.Items[0].ProxyCount != 1 || receipt.Items[1].Name != "unrelated" || receipt.Items[1].ProxyCount != 0 ||

@@ -60,7 +60,7 @@ rules: ['MATCH,Current']
 		t.Fatalf("start actual fixed core: %+v", state)
 	}
 	defer engine.Stop(1)
-	query := vpntun.NodeRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: "test", Action: "query"}
+	query := vpntun.NodeRequest{RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: "test"}, Action: "query"}
 	initial := engine.Nodes(query)
 	if len(initial.Groups) != 2 || initial.Groups[0].Members[0].DelayFailed || initial.Groups[0].Members[0].DelayMs != nil || len(initial.HealthChecks) != 0 {
 		t.Fatalf("expected unmeasured directory before the explicit action: %+v", initial)
@@ -146,7 +146,7 @@ func TestNodeHealthCancelAndReloadJoinTheOldMeasurement(t *testing.T) {
 			t.Fatal(message)
 		}
 	}
-	query := vpntun.NodeRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: "cancel", Action: "query"}
+	query := vpntun.NodeRequest{RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: "cancel"}, Action: "query"}
 	start := query
 	start.Action, start.CheckScope, start.Group = "health-start", "group", "Current"
 	start.Revision = engine.Nodes(query).Groups[0].Revision
@@ -231,7 +231,7 @@ func TestNodeHealthRetainsActualFallbackRouting(t *testing.T) {
 		t.Fatalf("start: %+v", state)
 	}
 	defer engine.Stop(1)
-	query := vpntun.NodeRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: "fallback", Action: "query"}
+	query := vpntun.NodeRequest{RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: "fallback"}, Action: "query"}
 	start := query
 	start.Action, start.CheckScope, start.Group = "health-start", "group", "Auto"
 	start.Revision = engine.Nodes(query).Groups[0].Revision

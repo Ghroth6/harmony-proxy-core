@@ -93,7 +93,7 @@ rules: ['GEOSITE,TEST,REJECT', 'MATCH,DIRECT']
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := vpntun.GeoAdoptRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: identity, Kind: saved.Kind, Digest: saved.Digest}
+	request := vpntun.GeoAdoptRequest{RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: identity}, Kind: saved.Kind, Digest: saved.Digest}
 	old := request
 	old.ProfileRevision++
 	if result := engine.AdoptGeo(old); result.Code != "GEO_RUN_CHANGED" {

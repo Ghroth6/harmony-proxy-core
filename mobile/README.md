@@ -38,6 +38,12 @@ Mobile preprocessing filters the three named transparent types `tun`, `redir` an
 
 The mobile executor checks the actual socket acquisitions of each required named entry. A failed bind closes the entry's partial sockets and stops the run before it becomes ready. Stop also reports a release failure when a named listener's close fails. The [BC-11 host matrix](vpntun/named_test.go) checks all 20 fixed types. It observes filtering for three and checks loopback binds, conflicting second ports and rebinding for the 17 retained types. Separate requests exercise named HTTP and SOCKS forwarding. Target-system binding and peer interoperability have their own evidence.
 
+## 资源提供者
+
+节点、资源提供者和 Geo 操作均按运行代次、配置版本和配置 ID 核对当前图。[资源提供者 ABI](include/cb_provider_resources.h) 接收 `category` 为 `proxy` 或 `rule` 的请求。列表、更新、取消、确认与放弃 HTTPS 降级共用同一入口。回执携带请求的类别及运行身份中的代次和配置版本。节点提供者条目报告 `proxyCount` 和 `version`，规则提供者条目报告 `ruleCount`。清单每页最多 64 项。
+
+节点提供者接受新成员后同步实际代理组。重载和停止分别结束旧规则提供者的工作并释放其资源。取消只作用于选定类别、名称和尝试号，旧运行或旧版本的迟到结果返回 `RESOURCE_RUN_CHANGED`。调用方通过 `cb_free_v1` 释放回执。
+
 ## Initial platform network
 
 The [network snapshot ABI](include/cb_network.h) accepts a complete non-VPN observation with a monotonic generation, underlying network ID, interface details and DNS endpoints. Startup takes a lease on the exact observed online generation. Snapshot replacement returns busy while the run holds that lease, including when cleanup is unresolved. Live network changes have a separate lifecycle contract.

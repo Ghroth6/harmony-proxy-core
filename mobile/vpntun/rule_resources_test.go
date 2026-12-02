@@ -106,12 +106,12 @@ rules: ['RULE-SET,remote,REJECT', 'RULE-SET,local,REJECT', 'RULE-SET,fixed,REJEC
 	if result := engine.StartProxy(1, input, vpntun.ProxyOptions{Home: home, NetworkGeneration: 1, ConfigurationID: "rules-fixture"}); result.State != "running" {
 		t.Fatalf("start: %+v", result)
 	}
-	request := func(action, name string, attempt ...uint64) vpntun.RuleResourceReceipt {
-		query := vpntun.RuleResourceRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: "rules-fixture", Action: action, Name: name}
+	request := func(action, name string, attempt ...uint64) vpntun.ProviderResourceReceipt {
+		query := vpntun.ProviderResourceRequest{Category: "rule", RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: "rules-fixture"}, Action: action, Name: name}
 		if len(attempt) != 0 {
 			query.Attempt = attempt[0]
 		}
-		return engine.RuleResources(query)
+		return engine.ProviderResources(query)
 	}
 	assertRoute := func(domain, want string) {
 		t.Helper()
@@ -167,7 +167,7 @@ rules: ['RULE-SET,remote,REJECT', 'RULE-SET,local,REJECT', 'RULE-SET,fixed,REJEC
 	entered, release = make(chan struct{}), make(chan struct{})
 	body, etag = "payload:\n  - late.example\n", "\"late\""
 	mu.Unlock()
-	done := make(chan vpntun.RuleResourceReceipt, 1)
+	done := make(chan vpntun.ProviderResourceReceipt, 1)
 	go func() { done <- request("update", "remote") }()
 	select {
 	case <-entered:
@@ -260,7 +260,7 @@ rules: ['RULE-SET,file-mrs,REJECT', 'MATCH,DIRECT']
 	if result := engine.StartProxy(1, []byte(text), vpntun.ProxyOptions{Home: home, NetworkGeneration: 1, ConfigurationID: identity}); result.State != "running" {
 		t.Fatalf("start: %+v", result)
 	}
-	request := vpntun.RuleResourceRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: identity, Action: "update", Name: "file-mrs"}
+	request := vpntun.ProviderResourceRequest{Category: "rule", RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: identity}, Action: "update", Name: "file-mrs"}
 	rule := tunnel.Rules()[0]
 	matches := func(domain string) bool {
 		match, target := rule.Match(&C.Metadata{Host: domain}, C.RuleMatchHelper{})
@@ -352,10 +352,10 @@ rules: ['RULE-SET,file,REJECT', 'MATCH,DIRECT']
 	}
 }
 
-func retryRuleOperation(t *testing.T, engine *vpntun.Engine, request vpntun.RuleResourceRequest, code string) {
+func retryRuleOperation(t *testing.T, engine *vpntun.Engine, request vpntun.ProviderResourceRequest, code string) {
 	t.Helper()
 	for retries := 0; retries < 20; retries++ {
-		reply := engine.RuleResources(request)
+		reply := engine.ProviderResources(request)
 		if reply.Code != "RESOURCE_BUSY" {
 			if reply.Code != code {
 				t.Fatalf("unexpected rule operation: %+v, want %s", reply, code)
@@ -417,35 +417,35 @@ rules: ['RULE-SET,source,REJECT', 'MATCH,DIRECT']
 		}
 	}
 	start(1)
-	request := vpntun.RuleResourceRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: identity, Action: "list"}
-	list := engine.RuleResources(request)
+	request := vpntun.ProviderResourceRequest{Category: "rule", RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: identity}, Action: "list"}
+	list := engine.ProviderResources(request)
 	if list.Code != "" || len(list.Items) != 1 || list.Items[0].Code != "RESOURCE_HTTPS_DOWNGRADE" || cleartext.Load() != 0 || secureCalls.Load() != 1 {
 		t.Fatalf("initial redirect must stop before plaintext: %+v, requests %d/%d", list, secureCalls.Load(), cleartext.Load())
 	}
 	confirm := request
 	confirm.Name, confirm.Action, confirm.Challenge, confirm.Remember = "source", "confirm", list.Items[0].Challenge, true
-	if receipt := engine.RuleResources(confirm); receipt.Code != "" || cleartext.Load() != 1 {
+	if receipt := engine.ProviderResources(confirm); receipt.Code != "" || cleartext.Load() != 1 {
 		t.Fatalf("explicit consent: %+v, cleartext %d", receipt, cleartext.Load())
 	}
 	update := request
 	update.Name, update.Action = "source", "update"
-	if receipt := engine.RuleResources(update); receipt.Code != "" || cleartext.Load() != 2 {
+	if receipt := engine.ProviderResources(update); receipt.Code != "" || cleartext.Load() != 2 {
 		t.Fatalf("remembered consent: %+v, cleartext %d", receipt, cleartext.Load())
 	}
 	path.Store("/different")
-	changed := engine.RuleResources(update)
+	changed := engine.ProviderResources(update)
 	if changed.Code != "RESOURCE_HTTPS_DOWNGRADE" || changed.Items[0].Challenge == confirm.Challenge || cleartext.Load() != 2 {
 		t.Fatalf("changed HTTP destination reused a grant: %+v", changed)
 	}
 	abort := update
 	abort.Action, abort.Challenge = "abort", changed.Items[0].Challenge
-	if receipt := engine.RuleResources(abort); receipt.Code != "" || !receipt.Items[0].Paused {
+	if receipt := engine.ProviderResources(abort); receipt.Code != "" || !receipt.Items[0].Paused {
 		t.Fatalf("explicit abort: %+v", receipt)
 	}
 	engine.Stop(1)
 	start(2)
 	request.Generation = 2
-	list = engine.RuleResources(request)
+	list = engine.ProviderResources(request)
 	if list.Code != "" || !list.Items[0].Paused || list.Items[0].RuleCount != 1 || cleartext.Load() != 2 {
 		t.Fatalf("rebuilt source lost last accepted content or pause: %+v", list)
 	}
@@ -505,9 +505,9 @@ rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
 	if started := engine.StartProxy(1, makeInput(original.URL, 4), options); started.State != "running" {
 		t.Fatalf("start: %+v", started)
 	}
-	item := func(revision uint64) vpntun.RuleResourceItem {
+	item := func(revision uint64) vpntun.ProviderResourceItem {
 		t.Helper()
-		list := engine.RuleResources(vpntun.RuleResourceRequest{Generation: 1, ProfileRevision: revision, ConfigurationID: identity, Action: "list"})
+		list := engine.ProviderResources(vpntun.ProviderResourceRequest{Category: "rule", RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: revision, ConfigurationID: identity}, Action: "list"})
 		if list.Code != "" || len(list.Items) != 1 {
 			t.Fatalf("list revision %d: %+v", revision, list)
 		}
@@ -524,9 +524,9 @@ rules: ['RULE-SET,remote,REJECT', 'MATCH,DIRECT']
 	if calls.Load() != 2 || item(1).State != "updated" {
 		t.Fatalf("automatic retry did not adopt: %+v (%d requests)", item(1), calls.Load())
 	}
-	request := vpntun.RuleResourceRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: identity, Action: "update", Name: "remote"}
-	late := make(chan vpntun.RuleResourceReceipt, 1)
-	go func() { late <- engine.RuleResources(request) }()
+	request := vpntun.ProviderResourceRequest{Category: "rule", RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: identity}, Action: "update", Name: "remote"}
+	late := make(chan vpntun.ProviderResourceReceipt, 1)
+	go func() { late <- engine.ProviderResources(request) }()
 	select {
 	case <-active:
 	case <-time.After(2 * time.Second):

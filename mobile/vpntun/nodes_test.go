@@ -50,7 +50,7 @@ rules:
 		t.Fatalf("start proxy: %+v", state)
 	}
 	defer engine.Stop(1)
-	req := vpntun.NodeRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: "alpha", Action: "query"}
+	req := vpntun.NodeRequest{RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: "alpha"}, Action: "query"}
 	current := engine.Nodes(req)
 	if current.Code != "" || len(current.Groups) != 3 || current.Groups[0].Name != "Outer" ||
 		current.Groups[0].Members[0].Kind != "group" || current.Groups[0].Members[0].Name != "Inner" ||
@@ -164,7 +164,7 @@ rules: ['MATCH,Pick']
 		t.Fatalf("start duplicate fixture: %+v", state)
 	}
 	defer engine.Stop(1)
-	query := vpntun.NodeRequest{Generation: 1, ProfileRevision: 1, ConfigurationID: "duplicate", Action: "query"}
+	query := vpntun.NodeRequest{RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: "duplicate"}, Action: "query"}
 	dir := engine.Nodes(query)
 	if dir.Code != "" || len(dir.Groups) != 1 || len(dir.Groups[0].Members) != 3 {
 		t.Fatalf("directory discarded duplicate members: %+v", dir)

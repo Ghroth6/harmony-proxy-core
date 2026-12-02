@@ -27,15 +27,13 @@ type NodePreferenceStore interface {
 }
 
 type NodeRequest struct {
-	Generation      uint64 `json:"generation"`
-	ProfileRevision uint64 `json:"profileRevision"`
-	ConfigurationID string `json:"configurationId"`
-	Action          string `json:"action"`
-	Group           string `json:"group"`
-	Member          string `json:"member"`
-	Revision        string `json:"revision"`
-	CheckScope      string `json:"checkScope"`
-	CheckID         uint64 `json:"checkId"`
+	RunIdentity
+	Action     string `json:"action"`
+	Group      string `json:"group"`
+	Member     string `json:"member"`
+	Revision   string `json:"revision"`
+	CheckScope string `json:"checkScope"`
+	CheckID    uint64 `json:"checkId"`
 }
 
 type NodeReply struct {
@@ -250,11 +248,7 @@ func (e *Engine) Nodes(request NodeRequest) NodeReply {
 	out := NodeReply{Generation: request.Generation, ProfileRevision: request.ProfileRevision,
 		Persistence: "not-requested", Groups: []NodeGroup{}, Providers: []NodeProvider{}, HealthChecks: []NodeHealthBatch{}}
 	graph := e.nodeGraph
-	activation := e.startup.Load()
-	if request.Generation == 0 || request.Generation != e.last.Generation || request.ProfileRevision != e.profileRevision ||
-		request.ConfigurationID == "" || graph == nil || request.ConfigurationID != graph.configurationID ||
-		e.last.State != "running" || activation == nil || activation.state.Load() != startCommitted ||
-		e.transport != nil && e.transport.Err() != nil {
+	if !e.currentRun(request.RunIdentity) {
 		out.Code = "NODES_RUN_CHANGED"
 		return out
 	}

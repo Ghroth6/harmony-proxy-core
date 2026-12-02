@@ -64,7 +64,7 @@ func TestFirstProviderPublicationRestoresPendingSelections(t *testing.T) {
 		t.Fatalf("start: %+v", s)
 	}
 	defer engine.Stop(1)
-	req := vpntun.NodeRequest{Action: "query", Generation: 1, ProfileRevision: 1, ConfigurationID: configID}
+	req := vpntun.NodeRequest{Action: "query", RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: configID}}
 	before := engine.Nodes(req)
 	if before.Code != "" || before.Persistence != "restore-pending" || len(before.Groups) != 4 {
 		t.Fatalf("pending: %+v", before)
@@ -86,8 +86,8 @@ func TestFirstProviderPublicationRestoresPendingSelections(t *testing.T) {
 		}
 	}
 	ready.Store(true)
-	update := vpntun.ProxyResourceRequest{Action: "update", Name: "remote", Generation: 1, ProfileRevision: 1, ConfigurationID: configID}
-	if r := engine.ProxyResources(update); r.Code != "" || len(r.Items) != 1 || r.Items[0].State != "updated" {
+	update := vpntun.ProviderResourceRequest{Category: "proxy", Action: "update", Name: "remote", RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: configID}}
+	if r := engine.ProviderResources(update); r.Code != "" || len(r.Items) != 1 || r.Items[0].State != "updated" {
 		t.Fatalf("provider update: %+v", r)
 	}
 	// The first actual connection must use the saved member even if no nodes
@@ -125,8 +125,8 @@ func TestFirstProviderPublicationRestoresPendingSelections(t *testing.T) {
 	}
 	hold.Store(true)
 	update.ProfileRevision = 2
-	done := make(chan vpntun.ProxyResourceReceipt, 1)
-	go func() { done <- engine.ProxyResources(update) }()
+	done := make(chan vpntun.ProviderResourceReceipt, 1)
+	go func() { done <- engine.ProviderResources(update) }()
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):

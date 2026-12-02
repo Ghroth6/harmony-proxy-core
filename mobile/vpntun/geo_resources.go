@@ -18,12 +18,10 @@ type runGeoResources struct {
 }
 
 type GeoAdoptRequest struct {
-	Action          string           `json:"action,omitempty"`
-	Generation      uint64           `json:"generation"`
-	ProfileRevision uint64           `json:"profileRevision"`
-	ConfigurationID string           `json:"configurationId"`
-	Kind            georesource.Kind `json:"kind"`
-	Digest          string           `json:"digest"`
+	Action string `json:"action,omitempty"`
+	RunIdentity
+	Kind   georesource.Kind `json:"kind"`
+	Digest string           `json:"digest"`
 }
 
 func (e *Engine) installGeoResources(generation uint64, configurationID string, raw *config.RawConfig) error {
@@ -62,11 +60,7 @@ func (e *Engine) AdoptGeo(request GeoAdoptRequest) georesource.Adoption {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	resources := e.geoResources.Load()
-	activation := e.startup.Load()
-	if request.Generation == 0 || request.Generation != e.last.Generation || request.ProfileRevision != e.profileRevision ||
-		request.ConfigurationID == "" || e.nodeGraph == nil || request.ConfigurationID != e.nodeGraph.configurationID ||
-		e.last.State != "running" || resources == nil || activation == nil || activation.state.Load() != startCommitted ||
-		(e.transport != nil && e.transport.Err() != nil) {
+	if resources == nil || !e.currentRun(request.RunIdentity) {
 		return georesource.Adoption{State: "failed", Code: "GEO_RUN_CHANGED"}
 	}
 	switch request.Action {
