@@ -30,6 +30,37 @@ func TestProviderRequestRequiresAnExplicitKnownCategory(t *testing.T) {
 	}
 }
 
+func TestProviderWindowAndV1CursorShareBoundedResults(t *testing.T) {
+	requests := []struct {
+		input       string
+		next, count int
+	}{
+		{`{"category":"rule","action":"list","offset":64,"limit":2}`, 0, 68},
+		{`{"category":"rule","action":"list","cursor":64}`, 66, -1},
+	}
+	for _, row := range requests {
+		command, err := vpntun.DecodeProviderResourceRequest([]byte(row.input))
+		if err != nil || command.Window.Offset != 64 {
+			t.Fatalf("could not decode %s: %v", row.input, err)
+		}
+		result := command.Receipt("q", vpntun.ProviderResourceReceipt{Category: "rule", Total: 68, Items: []vpntun.ProviderResourceItem{{Name: "a"}, {Name: "b"}}})
+		if result.NextCursor != row.next || row.count < 0 && result.Count != nil || row.count >= 0 && (result.Count == nil || *result.Count != row.count) {
+			t.Fatalf("wrong wire projection for %s: %+v", row.input, result)
+		}
+	}
+	for _, raw := range []string{
+		`{"category":"proxy","action":"list","cursor":1,"offset":1,"limit":1}`,
+		`{"category":"proxy","action":"list","offset":-1,"limit":1}`,
+		`{"category":"rule","action":"list","offset":1,"limit":65}`,
+		`{"category":"rule","action":"list","offset":1}`,
+		`{"category":"rule","action":"update","offset":0,"limit":1}`,
+	} {
+		if _, err := vpntun.DecodeProviderResourceRequest([]byte(raw)); err == nil {
+			t.Fatalf("accepted invalid range: %s", raw)
+		}
+	}
+}
+
 // Both namespaces use a provider called shared and can issue the same numeric attempt.
 // Cancellation must still address one category in one exact graph.
 func TestProviderCancellationSeparatesOverlappingCategoriesAndRunIdentities(t *testing.T) {

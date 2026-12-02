@@ -168,21 +168,43 @@ func (s *Store) authorize(owner string, kind Kind, source string, hop subscripti
 	}
 }
 
-// Pending lists the latest currently missing acquisition for every Geo kind
-// in this profile. An already available source cannot be authorized here.
-func (s *Store) Pending(owner string) ([]Challenge, error) {
-	records, err := s.pendingRecords(owner)
+// RedirectObservation describes verified acquisition and grant facts. The app chooses
+// which prompts to display. Exact URLs never leave the private store.
+type RedirectObservation struct {
+	Kind               Kind   `json:"kind"`
+	ID                 string `json:"id"`
+	FromHost           string `json:"fromHost"`
+	TargetHost         string `json:"targetHost"`
+	Grant              string `json:"grant"`
+	SingleUseAvailable bool   `json:"singleUseAvailable"`
+	Missing            bool   `json:"missing"`
+}
+
+func (s *Store) Redirects(owner string) ([]RedirectObservation, error) {
+	records, err := s.latestRecords(owner)
 	if err != nil {
 		return nil, err
 	}
-	result := make([]Challenge, 0, len(records))
+	result := make([]RedirectObservation, 0, len(records))
 	for _, record := range records {
-		result = append(result, s.challenge(record))
+		missing, err := s.missing(record)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, s.observation(record, missing))
 	}
 	return result, nil
 }
 
-func (s *Store) pendingRecords(owner string) ([]consentRecord, error) {
+func (s *Store) missing(record consentRecord) (bool, error) {
+	_, _, err := s.Current(record.Kind, record.Source)
+	if errors.Is(err, ErrMissing) {
+		return true, nil
+	}
+	return false, err
+}
+
+func (s *Store) latestRecords(owner string) ([]consentRecord, error) {
 	if !validOwner(owner) {
 		return nil, ErrConsentStale
 	}
@@ -213,41 +235,47 @@ func (s *Store) pendingRecords(owner string) ([]consentRecord, error) {
 		if !exists {
 			continue
 		}
-		if _, _, err := s.Current(kind, record.Source); errors.Is(err, ErrMissing) {
-			result = append(result, record)
-		} else if err != nil {
-			return nil, err
-		}
+		result = append(result, record)
 	}
 	return result, nil
 }
 
-func (s *Store) Decide(owner, id, choice string) (Challenge, error) {
+// ChangeGrant checks the current profile, redirect and asset before issuing a permission.
+func (s *Store) ChangeGrant(owner, id, choice string) (RedirectObservation, error) {
 	if !validChoice(choice) {
-		return Challenge{}, ErrConsentStale
+		return RedirectObservation{}, ErrConsentStale
 	}
-	records, err := s.pendingRecords(owner)
+	records, err := s.latestRecords(owner)
 	if err != nil {
-		return Challenge{}, err
+		return RedirectObservation{}, err
 	}
 	for _, record := range records {
-		if record.ID == id {
-			return s.decide(record, choice)
+		if record.ID != id {
+			continue
 		}
+		missing, err := s.missing(record)
+		if err != nil {
+			return RedirectObservation{}, err
+		}
+		if !missing {
+			break
+		}
+		return s.decide(record, choice)
 	}
-	return Challenge{}, ErrConsentStale
+	return RedirectObservation{}, ErrConsentStale
 }
 
-func (s *Store) decide(record consentRecord, choice string) (Challenge, error) {
+func (s *Store) decide(record consentRecord, choice string) (RedirectObservation, error) {
 	ctx := context.Background()
-	if s.challenge(record).Choice == choice {
-		return s.challenge(record), nil
+	current := s.observation(record, true)
+	if record.Choice == choice && (choice != "once" || current.SingleUseAvailable) {
+		return current, nil
 	}
 	once := s.oncePath(record.ID)
 	if choice == "once" {
 		err := s.writeAtomic(ctx, once, func(*os.File) error { return nil })
 		if err != nil {
-			return Challenge{}, err
+			return RedirectObservation{}, err
 		}
 	}
 	record.Choice = choice
@@ -255,22 +283,52 @@ func (s *Store) decide(record consentRecord, choice string) (Challenge, error) {
 		if choice == "once" {
 			_ = os.Remove(once)
 		}
-		return Challenge{}, err
+		return RedirectObservation{}, err
 	}
 	if choice != "once" {
 		_ = os.Remove(once)
 	}
-	return s.challenge(record), nil
+	return s.observation(record, true), nil
 }
 
-func (s *Store) challenge(record consentRecord) Challenge {
-	from, _ := url.Parse(record.From) // Validated before reading or persisting.
+func (s *Store) observation(record consentRecord, missing bool) RedirectObservation {
+	from, _ := url.Parse(record.From)
 	target, _ := url.Parse(record.Target)
-	choice := record.Choice
-	if choice == "once" {
-		if stat, err := os.Lstat(s.oncePath(record.ID)); err != nil || !stat.Mode().IsRegular() {
-			choice = ""
+	result := RedirectObservation{Kind: record.Kind, ID: record.ID, FromHost: from.Host, TargetHost: target.Host, Grant: record.Choice, Missing: missing}
+	if record.Choice == "once" {
+		stat, err := os.Lstat(s.oncePath(record.ID))
+		result.SingleUseAvailable = err == nil && stat.Mode().IsRegular()
+	}
+	return result
+}
+
+// Pending and Decide preserve the original standalone cb_geo_file_v1 protocol.
+func (s *Store) Pending(owner string) ([]Challenge, error) {
+	observations, err := s.Redirects(owner)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]Challenge, 0, len(observations))
+	for _, observed := range observations {
+		if observed.Missing {
+			result = append(result, observed.legacyChallenge())
 		}
 	}
-	return Challenge{Kind: record.Kind, ID: record.ID, FromHost: from.Host, TargetHost: target.Host, Choice: choice}
+	return result, nil
+}
+
+func (s *Store) Decide(owner, id, choice string) (Challenge, error) {
+	observed, err := s.ChangeGrant(owner, id, choice)
+	if err != nil {
+		return Challenge{}, err
+	}
+	return observed.legacyChallenge(), nil
+}
+
+func (o RedirectObservation) legacyChallenge() Challenge {
+	choice := o.Grant
+	if choice == "once" && !o.SingleUseAvailable {
+		choice = ""
+	}
+	return Challenge{Kind: o.Kind, ID: o.ID, FromHost: o.FromHost, TargetHost: o.TargetHost, Choice: choice}
 }

@@ -29,12 +29,6 @@ func cb_provider_resources_v1(input *C.uint8_t, inputSize C.uint32_t, operation 
 	if err != nil {
 		return 1
 	}
-	result := struct {
-		RequestID string `json:"requestId"`
-		vpntun.ProviderResourceReceipt
-	}{
-		RequestID:               string(C.GoBytes(unsafe.Pointer(operation), C.int(operationSize))),
-		ProviderResourceReceipt: mobileVpn.ProviderResources(request),
-	}
-	return writeReceipt(result, output, outputSize)
+	result := mobileVpn.ProviderResources(request.ProviderResourceRequest)
+	return writeReceipt(request.Receipt(string(C.GoBytes(unsafe.Pointer(operation), C.int(operationSize))), result), output, outputSize)
 }

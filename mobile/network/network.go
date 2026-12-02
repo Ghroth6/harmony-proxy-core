@@ -11,7 +11,7 @@ import (
 	"github.com/metacubex/mihomo/component/platformnetwork"
 	"github.com/metacubex/mihomo/component/resolver"
 	_ "github.com/metacubex/mihomo/dns"
-	"github.com/metacubex/mihomo/mobile/internal/jsonvalue"
+	"github.com/metacubex/mihomo/mobile/jsonvalue"
 	"github.com/metacubex/mihomo/mobile/profile"
 	"github.com/metacubex/mihomo/mobile/validation"
 )

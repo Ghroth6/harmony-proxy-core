@@ -41,37 +41,8 @@ func ProxyResourceDeferral(raw *config.RawConfig) string {
 		default:
 			return "PROFILE_RESOURCE_DEFERRED"
 		}
-		if !safePayload(entry) {
-			return "PROFILE_RESOURCE_DEFERRED"
-		}
 	}
 	return ""
-}
-
-func safePayload(entry map[string]any) bool {
-	payload, exists := entry["payload"]
-	if !exists {
-		return true
-	}
-	rows, ok := payload.([]any)
-	if !ok {
-		return false
-	}
-	if override, ok := entry["override"].(map[string]any); ok {
-		normalized, valid := providerFields(override)
-		if _, canChangeArbitraryFields := normalized["override-expr"]; !valid || canChangeArbitraryFields {
-			return false
-		}
-	}
-	proxies := make([]map[string]any, 0, len(rows))
-	for _, item := range rows {
-		proxy, ok := item.(map[string]any)
-		if !ok {
-			return false
-		}
-		proxies = append(proxies, proxy)
-	}
-	return proxyConstructorDeferral(proxies, false) == ""
 }
 
 // The upstream structure decoder matches provider schema fields ignoring case.

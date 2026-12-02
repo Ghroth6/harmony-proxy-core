@@ -14,6 +14,8 @@ extern "C" {
 // restore takes a kind and expected manual digest, no body; a live reader
 // returns GEO_RUN_CHANGED. seed-fallback prepares a source-specific package
 // without disturbing a manual override.
+// observe-redirects returns missing asset and grant/one-use-marker facts without raw URLs.
+// grant-redirect updates the exact observed source. pending/decide retain their original v1 reply.
 int32_t cb_geo_file_v1(uint8_t *data, uint32_t size,
     uint8_t *command, uint32_t command_size,
     uint8_t **output, uint32_t *output_size);

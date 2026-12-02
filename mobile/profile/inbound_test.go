@@ -31,9 +31,13 @@ rules: ['MATCH,DIRECT']
 	if err != nil || len(decoded.Listeners) != 1 || decoded.Listeners[0]["name"] != "http-required" {
 		t.Fatalf("runtime did not retain the same required entry: %+v, %v", decoded, err)
 	}
-	for _, field := range []string{"redir-port", "tproxy-port"} {
+	for _, field := range []string{"redir-port", "tproxy-port", "iptables"} {
 		t.Run(field, func(t *testing.T) {
-			result := profile.Prepare(field, append(append([]byte(nil), input...), []byte(field+": 4321\n")...), root)
+			setting := field + ": 4321\n"
+			if field == "iptables" {
+				setting = "iptables: {enable: true}\n"
+			}
+			result := profile.Prepare(field, append(append([]byte(nil), input...), []byte(setting)...), root)
 			if result.State != "invalid" || result.Code != "PROFILE_TRANSPARENT_LISTENER_UNSUPPORTED" {
 				t.Fatalf("top-level transparent request was not reported: %+v", result)
 			}

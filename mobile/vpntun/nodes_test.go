@@ -63,6 +63,12 @@ rules:
 	echo(t, untouched)
 
 	req.Action, req.Group, req.Member, req.Revision = "select", "Inner", "DIRECT", current.Groups[1].Revision
+	stale := req
+	stale.Member, stale.Revision = "REJECT", "obsolete-directory"
+	if rejected := engine.Nodes(stale); rejected.Selected || rejected.Code != "NODES_LIST_CHANGED" || store.writes != 0 {
+		t.Fatalf("stale selection changed persisted or live state: %+v", rejected)
+	}
+	echo(t, throughGroup)
 	if result := engine.Nodes(req); !result.Selected || result.Changed || result.Closed != 0 || store.writes != 0 {
 		t.Fatalf("repeat changed or closed live connections: %+v", result)
 	}
