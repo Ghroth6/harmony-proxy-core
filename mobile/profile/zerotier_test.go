@@ -47,6 +47,8 @@ func TestOwnedZeroTierPlanetPreparesFromTheSelectedReferenceDirectory(t *testing
 	config := "proxies: [{name: scoped, type: zerotier, network: ff0000ffff000000, planet: planet/fixture.planet}]\nrules: ['MATCH,scoped']\n"
 	for _, tc := range []struct{ name, input, owner, code string }{
 		{"owned", config, id, ""},
+		{"ordinary-options", strings.Replace(config, "planet/fixture.planet", "planet/fixture.planet, low-bandwidth: true, encrypted-hello: true", 1), id, ""},
+		{"relay-underscore", strings.Replace(config, "planet/fixture.planet", "planet/fixture.planet, TCP_FALLBACK_MODE: auto", 1), id, "PROFILE_ZEROTIER_TRANSPORT_DEFERRED"},
 		{"other", config, "configuration-unrelated", "PROFILE_ZEROTIER_PLANET_UNAVAILABLE"},
 		{"escape", strings.Replace(config, "planet/fixture.planet", "../fixture.planet", 1), id, "PROFILE_ZEROTIER_PLANET_INVALID"},
 		{"missing", strings.Replace(config, "planet/fixture.planet", "missing.planet", 1), id, "PROFILE_ZEROTIER_PLANET_UNAVAILABLE"},

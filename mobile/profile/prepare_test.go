@@ -52,7 +52,7 @@ func TestPrepareDefersResourceSideEffects(t *testing.T) {
 	remote := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
 	defer remote.Close()
 	root := t.TempDir()
-	provider := []byte(fmt.Sprintf("proxy-providers:\n  remote:\n    type: http\n    url: %s\n    payload: [{name: unsupported, type: invalid}]\nrules: [\"MATCH,DIRECT\"]\n", remote.URL))
+	provider := []byte(fmt.Sprintf("proxy-providers:\n  remote:\n    type: http\n    url: %s\n    payload: [{name: unowned, type: zerotier}]\nrules: [\"MATCH,DIRECT\"]\n", remote.URL))
 	result := profile.Prepare("unowned-provider", provider, root)
 	if result.State != "deferred" || result.Code != "PROFILE_RESOURCE_DEFERRED" {
 		t.Fatalf("admitted an unowned provider: %+v", result)
@@ -117,8 +117,8 @@ func TestPrepareReportsActualDNSAndSnifferParseFailures(t *testing.T) {
 	}
 }
 
-func TestPrepareDefersTlsAdapterWithUpstreamFieldCasing(t *testing.T) {
-	result := profile.Prepare("tls", []byte("proxies:\n  - name: local\n    type: http\n    server: 127.0.0.1\n    port: 12345\n    TLS: true\n"), t.TempDir())
+func TestPrepareDefersTlsCredentialFileWithUpstreamFieldCasing(t *testing.T) {
+	result := profile.Prepare("tls", []byte("proxies:\n  - name: local\n    type: http\n    server: 127.0.0.1\n    port: 12345\n    TLS: true\n    Certificate: client.pem\n    PRIVATE_KEY: key.pem\n"), t.TempDir())
 	if result.State != "deferred" || result.Code != "PROFILE_ADAPTER_DEFERRED" {
 		t.Fatalf("TLS constructor entered from a differently cased option: %+v", result)
 	}
@@ -179,8 +179,8 @@ func TestPrepareChecksBaseOutboundValuesAndDefersExternalConstructorInputs(t *te
 		{"rematch-missing-target", "    type: rematch\n", "invalid", "PROFILE_PARSE_INVALID"},
 		{"invalid-shadowsocks-cipher", "    type: ss\n    server: 127.0.0.1\n    port: 12345\n    cipher: fixture-unknown\n    password: local-fixture\n", "invalid", "PROFILE_PARSE_INVALID"},
 		{"local-ssh-file", "    type: ssh\n    server: 127.0.0.1\n    port: 12345\n    username: fixture\n    PRIVATE-KEY: ./not-a-preparation-asset\n", "deferred", "PROFILE_ADAPTER_DEFERRED"},
-		{"vmess-shared-transport", "    type: vmess\n    server: 127.0.0.1\n    port: 12345\n    network: grpc\n", "deferred", "PROFILE_ADAPTER_DEFERRED"},
-		{"snell-reusable", "    type: snell\n    server: 127.0.0.1\n    port: 12345\n    version: 4\n    reuse: true\n    psk: local-fixture\n", "deferred", "PROFILE_ADAPTER_DEFERRED"},
+		{"vmess-shared-transport", "    type: vmess\n    server: 127.0.0.1\n    port: 12345\n    network: grpc\n    uuid: 064f7d13-9df6-42f8-897a-2e78c1b5c132\n    alterId: 0\n    cipher: auto\n", "ready", ""},
+		{"snell-reusable", "    type: snell\n    server: 127.0.0.1\n    port: 12345\n    version: 4\n    reuse: true\n    psk: local-fixture\n", "ready", ""},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			input := []byte("proxies:\n  - name: chosen\n" + fixture.input + "rules: ['MATCH,chosen']\n")

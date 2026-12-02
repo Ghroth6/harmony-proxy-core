@@ -45,14 +45,14 @@ type proxyProviderSchema struct {
 }
 
 func ParseProxyProvider(name string, mapping map[string]any, tunnel C.Tunnel) (P.ProxyProvider, error) {
-	return parseProxyProvider(name, mapping, tunnel, false)
+	return parseProxyProvider(name, mapping, tunnel, false, nil)
 }
 
-func ParseScopedProxyProvider(name string, mapping map[string]any, tunnel C.Tunnel) (P.ProxyProvider, error) {
-	return parseProxyProvider(name, mapping, tunnel, true)
+func ParseScopedProxyProvider(name string, mapping map[string]any, tunnel C.Tunnel, admit func(map[string]any) error) (P.ProxyProvider, error) {
+	return parseProxyProvider(name, mapping, tunnel, true, admit)
 }
 
-func parseProxyProvider(name string, mapping map[string]any, tunnel C.Tunnel, scoped bool) (P.ProxyProvider, error) {
+func parseProxyProvider(name string, mapping map[string]any, tunnel C.Tunnel, scoped bool, admit func(map[string]any) error) (P.ProxyProvider, error) {
 	decoder := structure.NewDecoder(structure.Option{TagName: "provider", WeaklyTypedInput: true})
 
 	schema := &proxyProviderSchema{
@@ -78,7 +78,7 @@ func parseProxyProvider(name string, mapping map[string]any, tunnel C.Tunnel, sc
 	}
 	hc := NewHealthCheck([]C.Proxy{}, schema.HealthCheck.URL, uint(schema.HealthCheck.TestTimeout), hcInterval, schema.HealthCheck.Lazy, expectedStatus)
 
-	parser, err := newProxiesParser(name, tunnel, schema.Filter, schema.ExcludeFilter, schema.ExcludeType, schema.DialerProxy, schema.Override, schema.AgeSecretKey, scoped)
+	parser, err := newProxiesParser(name, tunnel, schema.Filter, schema.ExcludeFilter, schema.ExcludeType, schema.DialerProxy, schema.Override, schema.AgeSecretKey, scoped, admit)
 	if err != nil {
 		return nil, err
 	}
