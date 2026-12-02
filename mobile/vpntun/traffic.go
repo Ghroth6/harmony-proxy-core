@@ -9,9 +9,10 @@ import (
 )
 
 type TrafficSample struct {
-	ElapsedMs     int64 `json:"elapsedMs"`
-	UploadBytes   int64 `json:"uploadBytes"`
-	DownloadBytes int64 `json:"downloadBytes"`
+	ElapsedMs     int64  `json:"elapsedMs"`
+	UploadBytes   int64  `json:"uploadBytes"`
+	DownloadBytes int64  `json:"downloadBytes"`
+	Outlet        Outlet `json:"outlet"`
 }
 
 type TrafficObservation struct {
@@ -58,6 +59,10 @@ func (e *Engine) Traffic(generation uint64) TrafficObservation {
 		return result
 	}
 	result.Code = ""
-	result.Sample = &TrafficSample{ElapsedMs: elapsed, UploadBytes: upBytes, DownloadBytes: downBytes}
+	outlet := e.currentOutlet()
+	if outlet.Kind == "unknown" && observedSplit() {
+		outlet.Kind = "split"
+	}
+	result.Sample = &TrafficSample{ElapsedMs: elapsed, UploadBytes: upBytes, DownloadBytes: downBytes, Outlet: outlet}
 	return result
 }

@@ -82,6 +82,7 @@ type NodeProvider struct {
 
 type runNodes struct {
 	configurationID string
+	outletRules     []outletRule
 	config          *config.Config
 	mu              sync.Mutex
 	pending         map[string]string
