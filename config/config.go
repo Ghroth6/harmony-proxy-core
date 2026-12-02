@@ -478,7 +478,8 @@ type RawConfig struct {
 
 	ClashForAndroid RawClashForAndroid `yaml:"clash-for-android" json:"clash-for-android"`
 
-	MobileZeroTierPlanet func(string) ([]byte, error) `yaml:"-" json:"-"`
+	MobileZeroTierPlanet    func(string) ([]byte, error) `yaml:"-" json:"-"`
+	MobileProviderAdmission func(map[string]any) error   `yaml:"-" json:"-"`
 }
 
 // Parse config
@@ -795,6 +796,12 @@ func ReleaseProxyState(proxies map[string]C.Proxy, providers map[string]P.ProxyP
 		if closer, ok := provider.(io.Closer); ok {
 			release = errors.Join(release, closer.Close())
 		}
+		// Compatible providers borrow the top-level adapters. Declared providers own their parsed rows.
+		if provider.VehicleType() != P.Compatible {
+			for _, proxy := range provider.Proxies() {
+				release = errors.Join(release, proxy.Close())
+			}
+		}
 	}
 	for _, proxy := range proxies {
 		release = errors.Join(release, proxy.Close())
@@ -996,7 +1003,9 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	var AllProviders []string
 	parseProvider := provider.ParseProxyProvider
 	if cfg.MobileProxyResources {
-		parseProvider = provider.ParseScopedProxyProvider
+		parseProvider = func(name string, mapping map[string]any, tunnel C.Tunnel) (P.ProxyProvider, error) {
+			return provider.ParseScopedProxyProvider(name, mapping, tunnel, cfg.MobileProviderAdmission)
+		}
 	}
 	// parse and initial providers
 	for name, mapping := range providersConfig {

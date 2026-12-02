@@ -105,10 +105,14 @@ func PrepareScoped(operationID string, input []byte, preparationRoot string, sco
 	// The parser uses the same range, filters and upstream settings with an
 	// in-memory pool. Only the runtime owner may open the shared cache.db.
 	raw.Profile.StoreFakeIP = false
+	raw.MobileProviderAdmission = prepareProviderOutbound
 	packageGeo := planGeo(raw)
 	parsed, err := config.ParseRawConfig(raw)
 	if err != nil {
 		receipt.State, receipt.Code = "invalid", "PROFILE_PARSE_INVALID"
+		if errors.Is(err, errProviderOutboundDeferred) {
+			receipt.State, receipt.Code = "deferred", "PROFILE_RESOURCE_DEFERRED"
+		}
 		if errors.Is(err, config.ErrProxyRelease) {
 			receipt.State, receipt.Code = "failure", "PROFILE_CLEANUP_FAILED"
 		}

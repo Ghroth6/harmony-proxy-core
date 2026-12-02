@@ -33,6 +33,8 @@ type Client struct {
 
 	clientMetadata     string
 	idleSessionTimeout time.Duration
+	idleCheckInterval  time.Duration
+	cleanupOnce        sync.Once
 	minIdleSession     int
 	disableReuse       bool
 }
@@ -55,9 +57,7 @@ func NewClient(ctx context.Context, dialOut util.DialOutFunc, _padding *atomic.P
 	}
 	c.die, c.dieCancel = context.WithCancel(ctx)
 	c.idleSession = skiplist.NewSkipList[uint64, *Session]()
-	if !c.disableReuse {
-		util.StartRoutine(c.die, idleSessionCheckInterval, c.idleCleanup)
-	}
+	c.idleCheckInterval = idleSessionCheckInterval
 	return c
 }
 
@@ -73,6 +73,8 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 	var err error
 
 	if !c.disableReuse {
+		// Parsing a configuration has no idle sessions and must not start a background worker.
+		c.cleanupOnce.Do(func() { util.StartRoutine(c.die, c.idleCheckInterval, c.idleCleanup) })
 		session = c.getIdleSession()
 	}
 	if session == nil {
