@@ -11,7 +11,7 @@ import (
 
 	"github.com/metacubex/mihomo/component/resource"
 	P "github.com/metacubex/mihomo/constant/provider"
-	"github.com/metacubex/mihomo/mobile/internal/jsonvalue"
+	"github.com/metacubex/mihomo/mobile/jsonvalue"
 )
 
 // ProviderResourceRequest identifies both the running configuration and the provider namespace.
