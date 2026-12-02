@@ -1,0 +1,35 @@
+//go:build linux && ohos && with_gvisor
+
+package bridge
+
+/*
+#include <stdint.h>
+*/
+import "C"
+
+import (
+	"unsafe"
+
+	"github.com/metacubex/mihomo/mobile/validation"
+	"github.com/metacubex/mihomo/mobile/vpntun"
+)
+
+//export cb_run_inspection_v1
+func cb_run_inspection_v1(input *C.uint8_t, inputSize C.uint32_t, operation *C.uint8_t, operationSize C.uint32_t,
+	output **C.uint8_t, outputSize *C.uint32_t) C.int32_t {
+	if output == nil || outputSize == nil {
+		return 1
+	}
+	*output, *outputSize = nil, 0
+	if input == nil || inputSize == 0 || inputSize > 4096 || operation == nil ||
+		operationSize == 0 || operationSize > validation.MaxOperationBytes {
+		return 1
+	}
+	request, err := vpntun.DecodeInspectionRequest(C.GoBytes(unsafe.Pointer(input), C.int(inputSize)))
+	if err != nil {
+		return 1
+	}
+	result := mobileVpn.InspectRun(request)
+	result.RequestID = string(C.GoBytes(unsafe.Pointer(operation), C.int(operationSize)))
+	return writeReceipt(result, output, outputSize)
+}
