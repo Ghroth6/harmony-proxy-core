@@ -1,7 +1,12 @@
 package profile_test
 
 import (
+	"bytes"
+	"runtime/pprof"
+
 	"fmt"
+	C "github.com/metacubex/mihomo/constant"
+	P "github.com/metacubex/mihomo/constant/provider"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -113,5 +118,56 @@ func TestPlatformOutboundDeferralChecksOnlyTheEffectivePlatformRestriction(t *te
 		if got := profile.PlatformOutboundDeferral([]map[string]any{tc.proxy}); got != tc.code {
 			t.Fatalf("got %q, want %q", got, tc.code)
 		}
+	}
+}
+
+func TestPreparingAnyTLSProviderDoesNotLeaveAnIdleSessionWorker(t *testing.T) {
+	// The idle routine has no work until the first stream. A long interval
+	// makes a leaked worker observable even after its candidate has been closed.
+	workers := func() int {
+		var stacks bytes.Buffer
+		if err := pprof.Lookup("goroutine").WriteTo(&stacks, 2); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(stacks.String(), "github.com/metacubex/mihomo/transport/anytls/util.StartRoutine.func1(")
+	}
+	before := workers()
+	const input = "proxy-providers:\n  fixture:\n    type: inline\n    payload:\n      - {name: first, type: anytls, server: 127.0.0.1, port: 1, password: fixture, idle-session-check-interval: 7200}\n"
+	for _, tc := range []struct{ name, extra, state string }{
+		{"released", "", "ready"},
+		{"partial", "      - {name: second, type: zerotier}\n", "deferred"},
+	} {
+		got := profile.Prepare(tc.name, []byte(input+tc.extra+"rules: ['MATCH,DIRECT']\n"), t.TempDir())
+		if got.State != tc.state || workers() != before {
+			t.Fatalf("provider preparation retained an idle worker: %+v", got)
+		}
+	}
+}
+
+type trackedCandidateMember struct {
+	C.Proxy
+	closed int
+}
+
+func (p *trackedCandidateMember) Close() error { p.closed++; return nil }
+
+type trackedCandidateProvider struct {
+	P.ProxyProvider
+	kind   P.VehicleType
+	member C.Proxy
+}
+
+func (p trackedCandidateProvider) Close() error               { return nil }
+func (p trackedCandidateProvider) VehicleType() P.VehicleType { return p.kind }
+func (p trackedCandidateProvider) Proxies() []C.Proxy         { return []C.Proxy{p.member} }
+
+func TestReleasingParsedProvidersClosesOwnedMembersOnce(t *testing.T) {
+	top, supplied := &trackedCandidateMember{}, &trackedCandidateMember{}
+	err := config.ReleaseProxyState(map[string]C.Proxy{"top": top}, map[string]P.ProxyProvider{
+		"compatible": trackedCandidateProvider{kind: P.Compatible, member: top},
+		"inline":     trackedCandidateProvider{kind: P.Inline, member: supplied},
+	})
+	if err != nil || top.closed != 1 || supplied.closed != 1 {
+		t.Fatalf("release: top %d, supplied %d, %v", top.closed, supplied.closed, err)
 	}
 }
