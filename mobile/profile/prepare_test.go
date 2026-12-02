@@ -175,6 +175,7 @@ func TestPrepareBaseOutboundProfilesThroughTheFixedParser(t *testing.T) {
 func TestPrepareChecksBaseOutboundValuesAndDefersExternalConstructorInputs(t *testing.T) {
 	root := t.TempDir()
 	for _, fixture := range []struct{ name, input, state, code string }{
+		{"ordinary-dial-options", "    type: ss\n    server: 127.0.0.1\n    port: 12345\n    cipher: aes-128-gcm\n    password: fixture\n    tfo: true\n    mptcp: true\n", "ready", ""},
 		{"rematch-missing-target", "    type: rematch\n", "invalid", "PROFILE_PARSE_INVALID"},
 		{"invalid-shadowsocks-cipher", "    type: ss\n    server: 127.0.0.1\n    port: 12345\n    cipher: fixture-unknown\n    password: local-fixture\n", "invalid", "PROFILE_PARSE_INVALID"},
 		{"local-ssh-file", "    type: ssh\n    server: 127.0.0.1\n    port: 12345\n    username: fixture\n    PRIVATE-KEY: ./not-a-preparation-asset\n", "deferred", "PROFILE_ADAPTER_DEFERRED"},

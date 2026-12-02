@@ -130,25 +130,14 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 		return e.failStart(device, code)
 	}
 	e.networkLease = lease
-	raw, err := profile.DecodeRuntime(input)
-	if errors.Is(err, profile.ErrTransparentListener) {
-		return e.failStart(device, "VPN_TRANSPARENT_LISTENER_UNSUPPORTED")
-	}
-	if err != nil {
-		return e.failStart(device, "VPN_CONFIG_INVALID")
-	}
-	if code := profile.RuleResourceDeferral(raw); code != "" {
-		return e.failStart(device, code)
-	}
-	if code := profile.ProxyResourceDeferral(raw); code != "" {
+	raw, code := decodeRunProfile(input, vpn, "VPN_CONFIG_INVALID")
+	if code != "" {
 		return e.failStart(device, code)
 	}
 	if vpn {
 		if _, err := parseOptions(options); err != nil {
 			return e.failStart(device, "VPN_TUN_OPTIONS_INVALID")
 		}
-	} else if !requestsExplicitListener(raw) {
-		return e.failStart(device, "PROXY_NO_USABLE_ENTRY")
 	}
 	if !filepath.IsAbs(options.Home) {
 		return e.failStart(device, "VPN_HOME_INVALID")
@@ -164,7 +153,8 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 		C.SetHomeDir(home)
 		e.home = home
 	}
-	if code := profile.BindZeroTierPlanets(raw, profile.MaterialScope{RuntimeHome: e.home, ConfigurationID: options.ConfigurationID}); code != "" {
+	plan, code := e.planRunProfile(options.ConfigurationID, raw)
+	if code != "" {
 		return e.failStart(device, code)
 	}
 	if attempt.state.Load() == startCancelled {
@@ -176,46 +166,12 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if attempt.state.Load() == startCancelled {
 		return e.failStart(device, "VPN_START_CANCELLED")
 	}
-	if !runtimeDNSCacheReady(raw) {
-		return e.failStart(device, "VPN_DNS_CACHE_UNAVAILABLE")
-	}
-	locations, valid := planProxyResources(e.home, options.ConfigurationID, raw)
-	if !valid {
-		return e.failStart(device, "PROFILE_PROXY_RESOURCE_OWNER_INVALID")
-	}
-	ruleLocations, valid := planRuleResources(e.home, options.ConfigurationID, raw)
-	if !valid {
-		return e.failStart(device, "PROFILE_RULE_RESOURCE_OWNER_INVALID")
-	}
-	if err := e.installGeoResources(generation, options.ConfigurationID, raw); err != nil {
-		return e.failStart(device, "GEO_MATCHER_UNAVAILABLE")
-	}
-	configuration, err := config.ParseRawConfig(raw)
-	if err != nil {
-		if errors.Is(err, config.ErrProxyRelease) {
-			e.closeErr = errors.Join(e.closeErr, err)
-		}
-		return e.failStart(device, geoRuntimeCode(err, "VPN_CONFIG_INVALID"))
-	}
-	configuration.Profile.StoreSelected = false
-	e.installRuleResources(generation, ruleLocations, configuration)
-	e.installProxyResources(generation, locations, configuration)
-	e.nodeGraph = &runNodes{configurationID: options.ConfigurationID, config: configuration}
-	e.applied = true
-	if err := executor.ApplyConfigSuspended(configuration, true); err != nil {
-		e.closeErr = errors.Join(e.closeErr, err)
-		return e.failStart(device, "VPN_RELEASE_FAILED")
-	}
-	if attempt.state.Load() == startCancelled {
-		return e.failStart(device, "VPN_START_CANCELLED")
-	}
-	if !bindingsReady(configuration) {
-		return e.failStart(device, "VPN_LISTENER_NOT_READY")
-	}
-	if err := e.bindController(configuration, generation, 1); err != nil {
-		return e.failStart(device, "CONTROLLER_LISTENER_NOT_READY")
+	codes := activationCodes{"VPN_START_CANCELLED", "VPN_CONFIG_INVALID", "VPN_LISTENER_NOT_READY"}
+	if code := e.applyRunProfile(plan, 1, attempt, codes); code != "" {
+		return e.failStart(device, code)
 	}
 	if vpn {
+		var err error
 		e.transport, err = Open(context.Background(), device, options, tunnel.Tunnel)
 		if err != nil {
 			var failure *openFailure
@@ -228,16 +184,9 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 			return e.stopLocked("VPN_TUN_IO_FAILED")
 		}
 	}
-	pruned := e.restoreNodePreferences()
-	if !attempt.state.CompareAndSwap(startPending, startCommitted) {
+	if !e.commitRunProfile(attempt, 1) {
 		return e.stopLocked("VPN_START_CANCELLED")
 	}
-	e.pruneNodePreferences(pruned)
-	e.traffic = newTrafficBaseline()
-	tunnel.OnRunning()
-	e.profileRevision = 1
-	e.last = Snapshot{Generation: generation, State: "running"}
-	e.controller.Activate()
 	return e.last
 }
 

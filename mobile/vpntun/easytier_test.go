@@ -97,8 +97,8 @@ func TestFixedEasyTierUsesTheIndependentPrivatePeer(t *testing.T) {
 	if C.InitialDialTimeout(tunnel.Proxies()["actual-et"].Adapter()) != 0 {
 		t.Fatal("established overlay still extends the ordinary TCP timeout")
 	}
-	invalid := []byte(strings.Replace(string(input), "udp: true", "udp: true\n    unsupported-option: true", 1))
-	if reload := engine.Reload(1, 1, invalid); reload.Applied || reload.State != "running" || reload.Code != "PROFILE_ADAPTER_DEFERRED" {
+	invalid := []byte(strings.Replace(string(input), "proxies:\n", "proxies:\n  - {name: unsupported, type: hysteria, server: 127.0.0.1, port: 1, protocol: faketcp, up: 10 Mbps, down: 10 Mbps}\n", 1))
+	if reload := engine.Reload(1, 1, invalid); reload.Applied || reload.State != "running" || reload.Code != "PROFILE_HYSTERIA_FAKE_TCP_UNAVAILABLE" {
 		t.Fatalf("invalid EasyTier replacement changed the running policy: %+v", reload)
 	}
 	queryProxy(t, "http", entry, fmt.Sprintf("http://%s:%d/retained", serverIP, tcpPort), "from EasyTier /retained")

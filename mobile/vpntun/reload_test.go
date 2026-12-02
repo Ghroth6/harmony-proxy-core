@@ -117,3 +117,27 @@ func TestStartupAndReloadRejectPlatformListenersBeforeActivation(t *testing.T) {
 		}
 	}
 }
+
+func TestReloadAcceptsTheSameDialTimeOptionsAsStartup(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	var gate protection.Gate
+	if gate.InstallDialerHook() != protection.Success {
+		t.Fatal("install socket gate")
+	}
+	publishTestNetwork(t, 1)
+	engine := vpntun.NewEngine(&gate)
+	defer engine.Stop(1)
+	port, udp := mixedPortFixture(t)
+	defer udp.Close()
+	input := []byte(fmt.Sprintf("port: %d\nproxies: [{name: remote, type: ss, cipher: aes-128-gcm, password: fixture, server: 127.0.0.1, port: 1, tfo: true, mptcp: true}]\nrules: ['MATCH,DIRECT']\n", port.Port))
+	start := engine.StartProxy(1, input, vpntun.ProxyOptions{Home: home, NetworkGeneration: 1})
+	if start.State != "running" {
+		t.Fatalf("start: %+v", start)
+	}
+	if reload := engine.Reload(1, 1, input); !reload.Applied || reload.ProfileRevision != 2 {
+		t.Fatalf("same options admitted at start were rejected at reload: %+v", reload)
+	}
+}

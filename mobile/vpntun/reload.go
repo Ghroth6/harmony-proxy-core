@@ -6,9 +6,6 @@ import (
 	"errors"
 
 	"github.com/metacubex/mihomo/component/resolver"
-	"github.com/metacubex/mihomo/config"
-	"github.com/metacubex/mihomo/hub/executor"
-	"github.com/metacubex/mihomo/mobile/profile"
 	"github.com/metacubex/mihomo/tunnel"
 )
 
@@ -42,32 +39,13 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 	if expectedRevision == 0 || expectedRevision >= maxProfileRevision || expectedRevision != e.profileRevision {
 		return reject("RUN_RELOAD_REVISION_MISMATCH")
 	}
-	raw, err := profile.DecodeRuntime(input)
-	if errors.Is(err, profile.ErrTransparentListener) {
-		return reject("VPN_TRANSPARENT_LISTENER_UNSUPPORTED")
-	}
-	if err != nil {
-		return reject("RUN_RELOAD_CONFIG_INVALID")
-	}
-	if code := profile.BindZeroTierPlanets(raw, profile.MaterialScope{RuntimeHome: e.home, ConfigurationID: e.nodeGraph.configurationID}); code != "" {
+	raw, code := decodeRunProfile(input, e.transport != nil, "RUN_RELOAD_CONFIG_INVALID")
+	if code != "" {
 		return reject(code)
 	}
-	if code := profile.ParseDeferral(raw); code != "" {
+	plan, code := e.planRunProfile(e.nodeGraph.configurationID, raw)
+	if code != "" {
 		return reject(code)
-	}
-	if e.transport == nil && !requestsExplicitListener(raw) {
-		return reject("PROXY_NO_USABLE_ENTRY")
-	}
-	if !runtimeDNSCacheReady(raw) {
-		return reject("VPN_DNS_CACHE_UNAVAILABLE")
-	}
-	locations, valid := planProxyResources(e.home, e.nodeGraph.configurationID, raw)
-	if !valid {
-		return reject("PROFILE_PROXY_RESOURCE_OWNER_INVALID")
-	}
-	ruleLocations, valid := planRuleResources(e.home, e.nodeGraph.configurationID, raw)
-	if !valid {
-		return reject("PROFILE_RULE_RESOURCE_OWNER_INVALID")
 	}
 	attempt := e.startup.Load()
 	if !attempt.state.CompareAndSwap(startCommitted, startPending) {
@@ -88,47 +66,15 @@ func (e *Engine) Reload(generation, expectedRevision uint64, input []byte) Reloa
 		return stop("RUN_RELOAD_CANCELLED")
 	}
 	resolver.StoreFakePoolState()
-	if err := e.installGeoResources(generation, e.nodeGraph.configurationID, raw); err != nil {
-		return stop("GEO_MATCHER_UNAVAILABLE")
-	}
-	parsed, err := config.ParseRawConfig(raw)
-	if err != nil {
-		if errors.Is(err, config.ErrProxyRelease) {
-			e.closeErr = errors.Join(e.closeErr, err)
-		}
-		return stop(geoRuntimeCode(err, "RUN_RELOAD_PARSE_FAILED"))
-	}
-	if attempt.state.Load() != startPending {
-		e.closeErr = errors.Join(e.closeErr, profile.ReleaseParsed(parsed))
-		return stop("RUN_RELOAD_CANCELLED")
-	}
-	parsed.Profile.StoreSelected = false
-	e.installRuleResources(generation, ruleLocations, parsed)
-	e.installProxyResources(generation, locations, parsed)
-	e.nodeGraph = &runNodes{configurationID: e.nodeGraph.configurationID, config: parsed}
-	if err := executor.ApplyConfigSuspended(parsed, true); err != nil {
-		e.closeErr = errors.Join(e.closeErr, err)
-		return stop("VPN_RELEASE_FAILED")
-	}
-	if !bindingsReady(parsed) {
-		return stop("RUN_RELOAD_LISTENER_NOT_READY")
-	}
-	if err := e.bindController(parsed, generation, e.profileRevision+1); err != nil {
-		return stop("CONTROLLER_LISTENER_NOT_READY")
+	codes := activationCodes{"RUN_RELOAD_CANCELLED", "RUN_RELOAD_PARSE_FAILED", "RUN_RELOAD_LISTENER_NOT_READY"}
+	if code := e.applyRunProfile(plan, e.profileRevision+1, attempt, codes); code != "" {
+		return stop(code)
 	}
 	if e.transport != nil && e.transport.Err() != nil {
 		return stop("VPN_TUN_IO_FAILED")
 	}
-	pruned := e.restoreNodePreferences()
-	if !attempt.state.CompareAndSwap(startPending, startCommitted) {
+	if !e.commitRunProfile(attempt, e.profileRevision+1) {
 		return stop("RUN_RELOAD_CANCELLED")
 	}
-	e.pruneNodePreferences(pruned)
-	if e.sessionMode != nil {
-		tunnel.SetMode(*e.sessionMode)
-	}
-	tunnel.OnRunning()
-	e.profileRevision++
-	e.controller.Activate()
 	return ReloadReceipt{Snapshot: e.last, ProfileRevision: e.profileRevision, Applied: true}
 }
