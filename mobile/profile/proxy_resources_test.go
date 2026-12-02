@@ -76,7 +76,7 @@ rules: ['MATCH,DIRECT']
       override-expr: ['.tfo = true']`, "ready", ""},
 		{"changed-constructor", ordinary, rewrite, "deferred", "PROFILE_RESOURCE_DEFERRED"},
 		{"credential-path", keyFile, "", "deferred", "PROFILE_RESOURCE_DEFERRED"},
-		{"unknown-protocol", "{name: candidate, type: unknown}", "", "invalid", "PROFILE_PARSE_INVALID"},
+		{"unknown-protocol", "{name: candidate, type: unknown}", "", "deferred", "PROFILE_RESOURCE_DEFERRED"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := []byte(fmt.Sprintf(base, tc.row, tc.override))
