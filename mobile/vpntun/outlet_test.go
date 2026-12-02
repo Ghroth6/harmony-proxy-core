@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/mobile/protection"
 	"github.com/metacubex/mihomo/mobile/vpntun"
 	"github.com/metacubex/mihomo/tunnel"
@@ -100,4 +101,65 @@ func TestOutletAccountsForAStreamThatSurvivesReload(t *testing.T) {
 	if sample == nil || sample.Outlet.Kind == "single" {
 		t.Fatalf("old flow still uses DIRECT: %+v", sample)
 	}
+}
+
+func TestOutletTracksEffectiveRulesAfterDisableAndReenable(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	var gate protection.Gate
+	if gate.InstallDialerHook() != protection.Success {
+		t.Fatal("socket gate")
+	}
+	publishTestNetwork(t, 1)
+	engine := vpntun.NewEngine(&gate)
+	defer engine.Stop(1)
+	port, udp := mixedPortFixture(t)
+	defer udp.Close()
+	input := fmt.Sprintf("port: %d\nproxies: [{name: alternate, type: direct}]\nrules: ['MATCH,DIRECT', 'MATCH,alternate']\n", port.Port)
+	if result := engine.StartProxy(1, []byte(input), vpntun.ProxyOptions{Home: home, NetworkGeneration: 1}); result.State != "running" {
+		t.Fatal(result)
+	}
+	check := func(want string) {
+		t.Helper()
+		s := engine.Traffic(1).Sample
+		if s == nil || s.Outlet.Kind != "single" || s.Outlet.Name != want {
+			t.Fatalf("effective outlet want %s, got %+v", want, s)
+		}
+	}
+	check("DIRECT")
+	rules := tunnel.Rules()
+	first := rules[0].(C.RuleWrapper)
+	first.SetDisabled(true)
+	check("alternate")
+	first.SetDisabled(false)
+	check("DIRECT")
+	first.SetDisabled(true)
+	check("alternate")
+	rules[1].(C.RuleWrapper).SetDisabled(true)
+	check("DIRECT")
+	first.SetDisabled(false)
+	check("DIRECT")
+	rules[1].(C.RuleWrapper).SetDisabled(false)
+	check("DIRECT")
+	// A duplicate target after an enabled MATCH cannot make earlier disabled rules live.
+	updated := fmt.Sprintf("port: %d\nproxies: [{name: alternate, type: direct}]\nrules: ['DOMAIN,before.test,alternate', 'MATCH,DIRECT', 'DOMAIN,after.test,alternate']\n", port.Port)
+	if result := engine.Reload(1, 1, []byte(updated)); !result.Applied {
+		t.Fatal(result)
+	}
+	checkSplit := func() {
+		t.Helper()
+		sample := engine.Traffic(1).Sample
+		if sample == nil || sample.Outlet.Kind != "split" {
+			t.Fatalf("expected split: %+v", sample)
+		}
+	}
+	checkSplit()
+	first = tunnel.Rules()[0].(C.RuleWrapper)
+	first.SetDisabled(true)
+	check("DIRECT")
+	first.SetDisabled(false)
+	checkSplit()
+
 }

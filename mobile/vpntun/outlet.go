@@ -19,28 +19,58 @@ type Outlet struct {
 	DelayMs         *uint16 `json:"delayMs,omitempty"`
 }
 
-// Keep rule order up to the first unconditional route. UDP can still fall
-// through a MATCH whose selected outbound only carries TCP.
+// Coalesce rules with the same target only within a segment bounded by MATCH.
+// Top-level rule wrappers can be toggled at runtime without reloading the profile.
 type outletRule struct {
-	target string
-	final  bool
+	target        string
+	final         bool
+	alwaysEnabled bool
+	wrappers      []C.RuleWrapper
+}
+
+func (entry *outletRule) add(rule C.Rule) {
+	if wrapper, ok := rule.(C.RuleWrapper); ok {
+		entry.wrappers = append(entry.wrappers, wrapper)
+	} else {
+		entry.alwaysEnabled = true
+	}
+}
+
+func (entry *outletRule) enabled() bool {
+	if entry.alwaysEnabled {
+		return true
+	}
+	for _, wrapper := range entry.wrappers {
+		if !wrapper.IsDisabled() {
+			return true
+		}
+	}
+	return false
 }
 
 func outletRules(rules []C.Rule) []outletRule {
-	seen := make(map[string]bool)
-	directory := make([]outletRule, 0)
+	seen := make(map[string]int)
+	var directory []outletRule
 	for _, rule := range rules {
 		name := rule.Adapter()
 		if rule.RuleType() == C.SubRules {
 			name = ""
 		}
 		final := rule.RuleType() == C.MATCH
-		if !seen[name] || final {
-			directory = append(directory, outletRule{name, final})
-			seen[name] = true
+		at, found := seen[name]
+		if final || !found {
+			at = len(directory)
+			directory = append(directory, outletRule{target: name, final: final})
+			seen[name] = at
+		}
+		directory[at].add(rule)
+		if final {
+			// A UDP flow can fall through a MATCH with a TCP-only outbound.
+			// Disabling a MATCH also makes later rules reachable.
+			seen = make(map[string]int)
 		}
 	}
-	return append(directory, outletRule{target: "DIRECT", final: true})
+	return append(directory, outletRule{target: "DIRECT", final: true, alwaysEnabled: true})
 }
 
 // Only a selector chooses a fixed member independent of connection
@@ -140,6 +170,9 @@ func (e *Engine) currentOutlet() Outlet {
 			graph.outletRules = outletRules(graph.config.Rules)
 		}
 		for _, rule := range graph.outletRules {
+			if !rule.enabled() {
+				continue
+			}
 			root := graph.config.Proxies[rule.target]
 			leaf := fixedOutlet(root)
 			if leaf == nil {
