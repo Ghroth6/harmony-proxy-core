@@ -133,6 +133,9 @@ func TestGeoFirstFetchReopensExactConsentAndStopsChangedTransitions(t *testing.T
 	if matched, target := rule.Match(&C.Metadata{Host: "after.example"}, C.RuleMatchHelper{}); !matched || target != "REJECT" {
 		t.Fatal("new Geo data was saved without becoming an actual matcher")
 	}
+	if _, err := store.Decide(owner, replacement.ID, once); !errors.Is(err, georesource.ErrConsentStale) {
+		t.Fatalf("a previously shown dialog authorized an already adopted source: %v", err)
+	}
 	blocked(otherSource, 4)
 	initialOrigin := pending()
 	if _, err := store.Decide(owner, initialOrigin.ID, remember); err != nil {
