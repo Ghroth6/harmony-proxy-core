@@ -59,10 +59,7 @@ func (e *Engine) Traffic(generation uint64) TrafficObservation {
 		return result
 	}
 	result.Code = ""
-	outlet := e.currentOutlet()
-	if outlet.Kind == "unknown" && observedSplit() {
-		outlet.Kind = "split"
-	}
+	outlet := reconcileOutlet(e.currentOutlet())
 	result.Sample = &TrafficSample{ElapsedMs: elapsed, UploadBytes: upBytes, DownloadBytes: downBytes, Outlet: outlet}
 	return result
 }

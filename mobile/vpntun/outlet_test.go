@@ -70,3 +70,34 @@ func TestOutletFollowsEffectiveRoutingAndUsesOnlyRecordedDelay(t *testing.T) {
 		t.Fatal("retired outlet remained visible")
 	}
 }
+
+func TestOutletAccountsForAStreamThatSurvivesReload(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	var gate protection.Gate
+	if gate.InstallDialerHook() != protection.Success {
+		t.Fatal("socket gate")
+	}
+	publishTestNetwork(t, 1)
+	engine := vpntun.NewEngine(&gate)
+	defer engine.Stop(1)
+	port, udp := mixedPortFixture(t)
+	udp.Close()
+	base := fmt.Sprintf("mixed-port: %d\nproxies: [{name: alternate, type: direct}]\n", port.Port)
+	if start := engine.StartProxy(1, []byte(base+"rules: ['MATCH,DIRECT']\n"), vpntun.ProxyOptions{Home: home, NetworkGeneration: 1}); start.State != "running" {
+		t.Fatal(start)
+	}
+	flow := connectEcho(t, port, startEcho(t))
+	defer flow.Close()
+	echo(t, flow)
+	if next := engine.Reload(1, 1, []byte(base+"rules: ['MATCH,alternate']\n")); !next.Applied {
+		t.Fatal(next)
+	}
+	echo(t, flow)
+	sample := engine.Traffic(1).Sample
+	if sample == nil || sample.Outlet.Kind == "single" {
+		t.Fatalf("old flow still uses DIRECT: %+v", sample)
+	}
+}

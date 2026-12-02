@@ -12,6 +12,7 @@ import (
 )
 
 type Outlet struct {
+	provider        string
 	ProfileRevision uint64  `json:"profileRevision"`
 	Kind            string  `json:"kind"`
 	Name            string  `json:"name,omitempty"`
@@ -80,27 +81,42 @@ func recordedOutletDelay(proxy C.Proxy) *uint16 {
 	return &latest.Delay
 }
 
-// Different active tracker leaves prove a split even with metadata-dependent
-// routing. A sample of identical leaves cannot establish a unique route.
-func observedSplit() bool {
-	var firstName, firstProvider string
-	split, inspected := false, 0
+// A profile reload or mode change can leave streams on their previous route.
+// Verify a predicted outlet against the tracker before presenting it as unique.
+func reconcileOutlet(out Outlet) Outlet {
+	if out.Kind == "split" {
+		return out
+	}
+	name, provider := out.Name, out.provider
+	inspected, uncertain, split := 0, false, false
 	statistic.DefaultManager.Range(func(tracker statistic.Tracker) bool {
-		info := tracker.Info()
-		inspected++
-		if len(info.Chain) != 0 && info.Chain[0] != "" {
-			provider := ""
-			if len(info.ProviderChain) > 0 {
-				provider = info.ProviderChain[0]
-			}
-			if firstName == "" {
-				firstName, firstProvider = info.Chain[0], provider
-			}
-			split = firstName != info.Chain[0] || firstProvider != provider
+		if inspected == 128 {
+			uncertain = true
+			return false
 		}
-		return !split && inspected < 128
+		inspected++
+		info := tracker.Info()
+		if len(info.Chain) == 0 || info.Chain[0] == "" {
+			uncertain = true
+			return true
+		}
+		currentProvider := ""
+		if len(info.ProviderChain) > 0 {
+			currentProvider = info.ProviderChain[0]
+		}
+		if name == "" {
+			name, provider = info.Chain[0], currentProvider
+		}
+		split = name != info.Chain[0] || provider != currentProvider
+		return !split
 	})
-	return split
+	if split {
+		return Outlet{ProfileRevision: out.ProfileRevision, Kind: "split"}
+	}
+	if uncertain {
+		return Outlet{ProfileRevision: out.ProfileRevision, Kind: "unknown"}
+	}
+	return out
 }
 
 func (e *Engine) currentOutlet() Outlet {
@@ -146,6 +162,7 @@ func (e *Engine) currentOutlet() Outlet {
 	if len(name) == 0 || len(name) > 256 || strings.ContainsFunc(name, unicode.IsControl) {
 		return result
 	}
+	result.provider = destination.ProxyInfo().ProviderName
 	result.Kind, result.Name, result.DelayMs = "single", name, recordedOutletDelay(destination)
 	return result
 }
