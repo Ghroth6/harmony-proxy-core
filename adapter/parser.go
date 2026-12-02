@@ -8,6 +8,16 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 )
 
+// UnsupportedProxyTypeError identifies a syntactically valid declaration that this build cannot run.
+type UnsupportedProxyTypeError struct {
+	Type       string
+	InProvider bool
+}
+
+func (e *UnsupportedProxyTypeError) Error() string {
+	return fmt.Sprintf("unsupport proxy type: %s", e.Type)
+}
+
 func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error) {
 	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
 	proxyType, existType := mapping["type"].(string)
@@ -224,7 +234,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		}
 		proxy, err = outbound.NewEasyTier(*easyTierOption)
 	default:
-		return nil, fmt.Errorf("unsupport proxy type: %s", proxyType)
+		return nil, &UnsupportedProxyTypeError{Type: proxyType, InProvider: opt.ProviderName != ""}
 	}
 
 	if err != nil {

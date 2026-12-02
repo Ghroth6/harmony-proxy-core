@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
 	_ "github.com/metacubex/mihomo/hub/executor" // links the fixed parser's temporary general update
@@ -123,6 +124,13 @@ func PrepareScoped(operationID string, input []byte, preparationRoot string, sco
 	parsed, err := config.ParseRawConfig(raw)
 	if err != nil {
 		receipt.State, receipt.Code = "invalid", "PROFILE_PARSE_INVALID"
+		var unavailable *adapter.UnsupportedProxyTypeError
+		if errors.As(err, &unavailable) {
+			receipt.State, receipt.Code = "deferred", "PROFILE_ADAPTER_DEFERRED"
+			if unavailable.InProvider {
+				receipt.Code = "PROFILE_RESOURCE_DEFERRED"
+			}
+		}
 		if errors.Is(err, errProviderOutboundDeferred) {
 			receipt.State, receipt.Code = "deferred", "PROFILE_RESOURCE_DEFERRED"
 		}
