@@ -106,6 +106,10 @@ rules: ['RULE-SET,remote,REJECT', 'RULE-SET,local,REJECT', 'RULE-SET,fixed,REJEC
 	if result := engine.StartProxy(1, input, vpntun.ProxyOptions{Home: home, NetworkGeneration: 1, ConfigurationID: "rules-fixture"}); result.State != "running" {
 		t.Fatalf("start: %+v", result)
 	}
+	window := engine.ProviderResources(vpntun.ProviderResourceRequest{Category: "rule", RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: "rules-fixture"}, Action: "list", Window: vpntun.ProviderWindow{Offset: 1, Limit: 1}})
+	if window.Code != "" || window.Total != 3 || len(window.Items) != 1 || window.Items[0].Name != "local" {
+		t.Fatalf("one bounded row from the actual rule graph: %+v", window)
+	}
 	request := func(action, name string, attempt ...uint64) vpntun.ProviderResourceReceipt {
 		query := vpntun.ProviderResourceRequest{Category: "rule", RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: "rules-fixture"}, Action: action, Name: name}
 		if len(attempt) != 0 {

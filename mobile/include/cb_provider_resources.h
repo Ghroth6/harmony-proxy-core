@@ -9,7 +9,9 @@ extern "C" {
 
 // Operates on the active fixed engine's proxy and rule providers. The UTF-8 input
 // supplies category (proxy or rule), generation, profileRevision, configurationId, action, name,
-// attempt, challenge, remember and cursor. Resource bytes stay in the core.
+// attempt, challenge and remember. List requests can read a bounded offset/limit range
+// (1..64 rows) and receive its total, or use the original v1 cursor/nextCursor form.
+// Resource bytes stay in the core.
 // On transport success the caller owns the bounded UTF-8 receipt and releases
 // it using cb_free_v1. The receipt echoes the selected category. Proxy items report
 // proxyCount and version; rule items report ruleCount.

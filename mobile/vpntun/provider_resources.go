@@ -3,45 +3,28 @@
 package vpntun
 
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
-	"io"
 	"slices"
 
 	"github.com/metacubex/mihomo/component/resource"
 	P "github.com/metacubex/mihomo/constant/provider"
-	"github.com/metacubex/mihomo/mobile/jsonvalue"
 )
 
 // ProviderResourceRequest identifies both the running configuration and the provider namespace.
 type ProviderResourceRequest struct {
 	Category string `json:"category"`
 	RunIdentity
-	Action    string `json:"action"`
-	Name      string `json:"name"`
-	Attempt   uint64 `json:"attempt"`
-	Challenge string `json:"challenge"`
-	Remember  bool   `json:"remember"`
-	Cursor    int    `json:"cursor"`
+	Action    string         `json:"action"`
+	Name      string         `json:"name"`
+	Attempt   uint64         `json:"attempt"`
+	Challenge string         `json:"challenge"`
+	Remember  bool           `json:"remember"`
+	Window    ProviderWindow `json:"-"`
 }
 
-// DecodeProviderResourceRequest reads the bounded JSON accepted by cb_provider_resources_v1.
-func DecodeProviderResourceRequest(input []byte) (ProviderResourceRequest, error) {
-	var request ProviderResourceRequest
-	if err := jsonvalue.Validate(input); err != nil {
-		return request, err
-	}
-	decoder := json.NewDecoder(bytes.NewReader(input))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
-		return request, err
-	}
-	if decoder.Decode(new(any)) != io.EOF || request.Category != "proxy" && request.Category != "rule" {
-		return request, errors.New("invalid provider request")
-	}
-	return request, nil
-}
+// A bounded window lets callers select the rows they need without serializing the full catalog.
+type ProviderWindow struct{ Offset, Limit int }
+
+const MaxProviderRows = 64
 
 type ProviderResourceReceipt struct {
 	Category        string                 `json:"category"`
@@ -49,7 +32,7 @@ type ProviderResourceReceipt struct {
 	ProfileRevision uint64                 `json:"profileRevision"`
 	Code            string                 `json:"code"`
 	Items           []ProviderResourceItem `json:"items"`
-	NextCursor      int                    `json:"nextCursor,omitempty"`
+	Total           int                    `json:"-"`
 }
 
 type ProxyProviderCounts struct {
@@ -101,7 +84,7 @@ func (e *Engine) ProviderResources(request ProviderResourceRequest) ProviderReso
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.currentRun(request.RunIdentity) {
-		out.Code, out.Items, out.NextCursor = "RESOURCE_RUN_CHANGED", []ProviderResourceItem{}, 0
+		out.Code, out.Items, out.Total = "RESOURCE_RUN_CHANGED", []ProviderResourceItem{}, 0
 	}
 	return out
 }
@@ -110,7 +93,7 @@ func (e *Engine) ProviderResources(request ProviderResourceRequest) ProviderReso
 func applyProviderRequest[T P.Provider](request ProviderResourceRequest, providers map[string]T, out *ProviderResourceReceipt) {
 	if request.Action == "list" {
 		if request.Name != "" || request.Attempt != 0 || request.Challenge != "" || request.Remember ||
-			request.Cursor < 0 || request.Cursor > len(providers) {
+			request.Window.Offset < 0 || request.Window.Offset > len(providers) || request.Window.Limit < 0 || request.Window.Limit > MaxProviderRows {
 			out.Code = "RESOURCE_ACTION_INVALID"
 			return
 		}
@@ -119,17 +102,21 @@ func applyProviderRequest[T P.Provider](request ProviderResourceRequest, provide
 			names = append(names, name)
 		}
 		slices.Sort(names)
-		end := len(names)
-		if end-request.Cursor > 64 {
-			end = request.Cursor + 64
-			out.NextCursor = end
+		limit := request.Window.Limit
+		if limit == 0 {
+			limit = MaxProviderRows
 		}
-		for _, name := range names[request.Cursor:end] {
+		out.Total = len(names)
+		end := len(names)
+		if end-request.Window.Offset > limit {
+			end = request.Window.Offset + limit
+		}
+		for _, name := range names[request.Window.Offset:end] {
 			out.Items = append(out.Items, providerResourceItem(providers[name]))
 		}
 		return
 	}
-	if request.Name == "" || request.Cursor != 0 {
+	if request.Name == "" || request.Window != (ProviderWindow{}) {
 		out.Code = "RESOURCE_ACTION_INVALID"
 		return
 	}
