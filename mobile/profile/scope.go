@@ -55,17 +55,20 @@ func preparationOutboundDeferral(proxy map[string]any) string {
 		if proxyDecoder().Decode(proxy, &option) == nil && option.PrivateKey != "" && !strings.Contains(option.PrivateKey, "PRIVATE KEY") {
 			return "PROFILE_ADAPTER_DEFERRED"
 		}
-	case "http", "socks5":
-		var option struct {
-			TLS         bool   `proxy:"tls,omitempty"`
+	case "http", "socks5", "hysteria", "hysteria2", "tuic":
+		if proxy["type"] == "http" || proxy["type"] == "socks5" {
+			var option struct {
+				TLS bool `proxy:"tls,omitempty"`
+			}
+			if proxyDecoder().Decode(proxy, &option) != nil || !option.TLS {
+				break
+			}
+		}
+		var pair struct {
 			Certificate string `proxy:"certificate,omitempty"`
 			PrivateKey  string `proxy:"private-key,omitempty"`
 		}
-		if proxyDecoder().Decode(proxy, &option) == nil && option.TLS && externalKeyPair(option.Certificate, option.PrivateKey) {
-			return "PROFILE_ADAPTER_DEFERRED"
-		}
-	case "hysteria", "hysteria2", "tuic":
-		if externalKeyPair(textField(proxy, "certificate"), textField(proxy, "private-key")) {
+		if proxyDecoder().Decode(proxy, &pair) == nil && externalKeyPair(pair.Certificate, pair.PrivateKey) {
 			return "PROFILE_ADAPTER_DEFERRED"
 		}
 		if proxy["type"] == "hysteria2" {
