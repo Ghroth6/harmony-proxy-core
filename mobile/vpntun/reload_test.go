@@ -81,3 +81,39 @@ func TestReloadAdoptsRealBindingsInTheSameVpnAndStopsOnBindFailure(t *testing.T)
 		t.Fatalf("late reload restarted a stopped generation: %+v", late)
 	}
 }
+
+func TestStartupAndReloadRejectPlatformListenersBeforeActivation(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	var gate protection.Gate
+	if gate.InstallDialerHook() != protection.Success {
+		t.Fatal("install socket gate")
+	}
+	publishTestNetwork(t, 1)
+	engine := vpntun.NewEngine(&gate)
+	port, udp := mixedPortFixture(t)
+	defer udp.Close()
+	base := fmt.Sprintf("port: %d\nrules: ['MATCH,DIRECT']\n", port.Port)
+	options := vpntun.ProxyOptions{Home: home, NetworkGeneration: 1, ConfigurationID: "profile"}
+	for i, setting := range []string{"redir-port: 2345", "tproxy-port: 2345", "iptables: {enable: true}"} {
+		candidate := []byte(base + setting + "\n")
+		generation := uint64(2*i + 1)
+		start := engine.StartProxy(generation, candidate, options)
+		if start.State != "stopped" || start.Code != "VPN_TRANSPARENT_LISTENER_UNSUPPORTED" {
+			t.Fatalf("unexpected start for %s: %+v", setting, start)
+		}
+		generation++
+		if ready := engine.StartProxy(generation, []byte(base), options); ready.State != "running" {
+			t.Fatalf("valid start: %+v", ready)
+		}
+		reload := engine.Reload(generation, 1, candidate)
+		if reload.Applied || reload.State != "running" || reload.Code != start.Code || reload.ProfileRevision != 1 {
+			t.Fatalf("inconsistent reload for %s: %+v", setting, reload)
+		}
+		if stopped := engine.Stop(generation); stopped.State != "stopped" {
+			t.Fatalf("stop: %+v", stopped)
+		}
+	}
+}

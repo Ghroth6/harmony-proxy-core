@@ -205,4 +205,7 @@ rules: ['GEOSITE,TEST,REJECT', 'MATCH,DIRECT']
 	if changed := pending(); changed.ID == challenge.ID || changed.Choice != "" {
 		t.Fatalf("stopped reload carried an obsolete grant: %+v", changed)
 	}
+	if _, err := store.Decide(owner, challenge.ID, "remember"); err == nil || clearRequests.Load() != 1 {
+		t.Fatalf("obsolete consent authorized a different source: %v, requests=%d", err, clearRequests.Load())
+	}
 }
