@@ -51,12 +51,12 @@ func BindZeroTierPlanets(raw *config.RawConfig, scope MaterialScope) string {
 		switch {
 		case fields["planet"] == nil || fields["planet"] == "":
 			return "PROFILE_ZEROTIER_PLANET_REQUIRED"
-		case !validPlanetPath(planet):
+		case !validReferencePath(planet):
 			return "PROFILE_ZEROTIER_PLANET_INVALID"
 		}
 		data, loaded := planets[planet]
 		if !loaded {
-			data, err = readPlanetReference(scope, planet)
+			data, err = readMaterialReference(scope, planet, 8*1024) // four roots with at most 32 endpoints each
 			if err != nil {
 				return "PROFILE_ZEROTIER_PLANET_UNAVAILABLE"
 			}
@@ -105,7 +105,7 @@ func outboundFields(proxy map[string]any) (map[string]any, bool) {
 	return fields, true
 }
 
-func validPlanetPath(name string) bool {
+func validReferencePath(name string) bool {
 	if len(name) > 4096 || name == "." || !fs.ValidPath(name) || !filepath.IsLocal(filepath.FromSlash(name)) ||
 		strings.ContainsAny(name, `\<>:"|?*`) || strings.ContainsFunc(name, unicode.IsControl) {
 		return false
@@ -118,7 +118,7 @@ func validPlanetPath(name string) bool {
 	return true
 }
 
-func readPlanetReference(scope MaterialScope, name string) ([]byte, error) {
+func readMaterialReference(scope MaterialScope, name string, maxBytes int64) ([]byte, error) {
 	if !filepath.IsAbs(scope.RuntimeHome) || scope.ConfigurationID == "" || len(scope.ConfigurationID) > 256 ||
 		strings.ContainsFunc(scope.ConfigurationID, unicode.IsControl) {
 		return nil, fs.ErrInvalid
@@ -173,8 +173,6 @@ func readPlanetReference(scope MaterialScope, name string) ([]byte, error) {
 	if err != nil || !os.SameFile(info, current) {
 		return nil, fs.ErrInvalid
 	}
-	// The pinned wire format allows four roots, each with at most 32 endpoints.
-	const maxBytes = 8 * 1024
 	if current.Size() <= 0 || current.Size() > maxBytes {
 		return nil, fs.ErrInvalid
 	}

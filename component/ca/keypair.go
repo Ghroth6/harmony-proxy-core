@@ -39,6 +39,14 @@ func NewTLSKeyPairLoader(certificate, privateKey string) (func() (*tls.Certifica
 		}, nil
 	}
 
+	// A parsed PEM block is material, not a filename. In particular, a mismatched
+	// pair must fail without exposing either PEM value through filesystem errors.
+	certPEM, _ := pem.Decode([]byte(certificate))
+	keyPEM, _ := pem.Decode([]byte(privateKey))
+	if certPEM != nil || keyPEM != nil {
+		return nil, painTextErr
+	}
+
 	certificate = C.Path.Resolve(certificate)
 	privateKey = C.Path.Resolve(privateKey)
 	var loadErr error

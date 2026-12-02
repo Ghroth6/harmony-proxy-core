@@ -140,4 +140,8 @@ func TestReloadAcceptsTheSameDialTimeOptionsAsStartup(t *testing.T) {
 	if reload := engine.Reload(1, 1, input); !reload.Applied || reload.ProfileRevision != 2 {
 		t.Fatalf("same options admitted at start were rejected at reload: %+v", reload)
 	}
+	outside := []byte(fmt.Sprintf("port: %d\nproxies: [{name: remote, type: ssh, server: 127.0.0.1, port: 1, username: fixture, private-key: ../other.key}]\n", port.Port))
+	if reload := engine.Reload(1, 2, outside); reload.Applied || reload.State != "running" || reload.ProfileRevision != 2 || reload.Code != "PROFILE_ADAPTER_DEFERRED" {
+		t.Fatalf("an unowned credential crossed the live profile boundary: %+v", reload)
+	}
 }

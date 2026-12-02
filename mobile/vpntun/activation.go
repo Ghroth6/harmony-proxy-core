@@ -44,7 +44,11 @@ func decodeRunProfile(input []byte, vpn bool, invalidCode string) (*config.RawCo
 }
 
 func (e *Engine) planRunProfile(configurationID string, raw *config.RawConfig) (*runProfilePlan, string) {
-	if code := profile.BindZeroTierPlanets(raw, profile.MaterialScope{RuntimeHome: e.home, ConfigurationID: configurationID}); code != "" {
+	scope := profile.MaterialScope{RuntimeHome: e.home, ConfigurationID: configurationID}
+	if code := profile.BindOutboundCredentials(raw, scope); code != "" {
+		return nil, code
+	}
+	if code := profile.BindZeroTierPlanets(raw, scope); code != "" {
 		return nil, code
 	}
 	if !runtimeDNSCacheReady(raw) {

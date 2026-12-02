@@ -7,7 +7,6 @@ import (
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/structure"
 	"github.com/metacubex/mihomo/config"
-	"github.com/metacubex/tls"
 )
 
 // PlatformOutboundDeferral is shared by start and reload. Constructors which
@@ -50,34 +49,6 @@ func ParseDeferral(raw *config.RawConfig) string {
 
 func preparationOutboundDeferral(proxy map[string]any) string {
 	switch proxy["type"] {
-	case "ssh":
-		var option outbound.SshOption
-		if proxyDecoder().Decode(proxy, &option) == nil && option.PrivateKey != "" && !strings.Contains(option.PrivateKey, "PRIVATE KEY") {
-			return "PROFILE_ADAPTER_DEFERRED"
-		}
-	case "http", "socks5", "hysteria", "hysteria2", "tuic":
-		if proxy["type"] == "http" || proxy["type"] == "socks5" {
-			var option struct {
-				TLS bool `proxy:"tls,omitempty"`
-			}
-			if proxyDecoder().Decode(proxy, &option) != nil || !option.TLS {
-				break
-			}
-		}
-		var pair struct {
-			Certificate string `proxy:"certificate,omitempty"`
-			PrivateKey  string `proxy:"private-key,omitempty"`
-		}
-		if proxyDecoder().Decode(proxy, &pair) == nil && externalKeyPair(pair.Certificate, pair.PrivateKey) {
-			return "PROFILE_ADAPTER_DEFERRED"
-		}
-		if proxy["type"] == "hysteria2" {
-			var option outbound.Hysteria2Option
-			if proxyDecoder().Decode(proxy, &option) == nil && option.RealmOpts.Enable &&
-				externalKeyPair(option.RealmOpts.Certificate, option.RealmOpts.PrivateKey) {
-				return "PROFILE_ADAPTER_DEFERRED"
-			}
-		}
 	case "masque":
 		// CONNECT-IP creates its network stack in NewMasque. L4 opens it on dial.
 		if textField(proxy, "network") != "h3-l4proxy" {
@@ -91,16 +62,6 @@ func proxyDecoder() *structure.Decoder {
 	return structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
 }
 
-func externalKeyPair(certificate, privateKey string) bool {
-	if certificate == "" && privateKey == "" {
-		return false
-	}
-	// The upstream loader falls back to filesystem paths and installs a watcher
-	// only when it cannot parse the two inline PEM values.
-	_, err := tls.X509KeyPair([]byte(certificate), []byte(privateKey))
-	return err != nil
-}
-
 var errProviderOutboundDeferred = errors.New("provider outbound requires a runtime-owned constructor")
 
 func providerOutboundAdmission(proxy map[string]any) error {
@@ -109,13 +70,6 @@ func providerOutboundAdmission(proxy map[string]any) error {
 		return errProviderOutboundDeferred
 	}
 	return nil
-}
-
-func prepareProviderOutbound(proxy map[string]any) error {
-	if preparationOutboundDeferral(proxy) != "" {
-		return errProviderOutboundDeferred
-	}
-	return providerOutboundAdmission(proxy)
 }
 
 func textField(proxy map[string]any, name string) string {

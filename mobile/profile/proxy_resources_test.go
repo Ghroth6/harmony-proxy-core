@@ -99,9 +99,9 @@ rules: ['MATCH,DIRECT']
 	if !strings.Contains(err.Error(), "runtime-owned") {
 		t.Fatal(err)
 	}
-	// No SSH file is opened here: this checks the running owner's policy separately from preparation.
-	if err := raw.MobileProviderAdmission(map[string]any{"type": "ssh", "private-key": "scoped.key"}); err != nil {
-		t.Fatal(err)
+	// A provider without an explicitly bound configuration owner cannot resolve an SSH key.
+	if err := raw.MobileProviderAdmission(map[string]any{"type": "ssh", "private-key": "scoped.key"}); err == nil {
+		t.Fatal("unbound provider admitted a credential file")
 	}
 }
 

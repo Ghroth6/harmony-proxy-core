@@ -74,6 +74,10 @@ func PrepareScoped(operationID string, input []byte, preparationRoot string, sco
 		}
 		return receipt
 	}
+	if code := BindOutboundCredentials(raw, scope); code != "" {
+		receipt.State, receipt.Code = "deferred", code
+		return receipt
+	}
 	if code := ParseDeferral(raw); code != "" {
 		receipt.State, receipt.Code = "deferred", code
 		return receipt
@@ -105,7 +109,16 @@ func PrepareScoped(operationID string, input []byte, preparationRoot string, sco
 	// The parser uses the same range, filters and upstream settings with an
 	// in-memory pool. Only the runtime owner may open the shared cache.db.
 	raw.Profile.StoreFakeIP = false
-	raw.MobileProviderAdmission = prepareProviderOutbound
+	admit := raw.MobileProviderAdmission
+	raw.MobileProviderAdmission = func(proxy map[string]any) error {
+		if err := admit(proxy); err != nil {
+			return err
+		}
+		if preparationOutboundDeferral(proxy) != "" {
+			return errProviderOutboundDeferred
+		}
+		return nil
+	}
 	packageGeo := planGeo(raw)
 	parsed, err := config.ParseRawConfig(raw)
 	if err != nil {
