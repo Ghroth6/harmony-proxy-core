@@ -131,6 +131,7 @@ func (e *Engine) InspectRun(req InspectionRequest) InspectionReply {
 		} else {
 			out.readConnections(req)
 		}
+		out.fitPage()
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -153,17 +154,38 @@ func inspectionMatches(query string, values ...string) bool {
 	return false
 }
 
-// Bound each projected field as well as the number of rows so a rule or group
-// name cannot exhaust the IPC parcel. Preserve complete UTF-8 sequences.
-func inspectionText(value string, limit int) string {
-	if len(value) <= limit {
-		return value
+// Keep C ABI and RPC replies within the same one-MiB frame while preserving
+// the full target, matched rule and chain of every returned connection.
+func inspectionPageLength[T any](rows []T) int {
+	remaining := 1024*1024 - 1024 // envelope, request identity and delimiters
+	for i, row := range rows {
+		encoded, err := json.Marshal(row)
+		if err != nil || len(encoded)+1 > remaining {
+			return i
+		}
+		remaining -= len(encoded) + 1
 	}
-	end := limit - len("…")
-	for end > 0 && !utf8.RuneStart(value[end]) {
-		end--
+	return len(rows)
+}
+
+func (out *InspectionReply) fitPage() {
+	if count := inspectionPageLength(out.Connections); count < len(out.Connections) {
+		out.Connections = out.Connections[:count]
+		if count == 0 {
+			out.Code, out.Next = "INSPECTION_REPLY_INVALID", ""
+			return
+		}
+		out.Next = out.Connections[count-1].ID
 	}
-	return value[:end] + "…"
+	if count := inspectionPageLength(out.Rules); count < len(out.Rules) {
+		index := out.Rules[count].Index
+		out.Rules = out.Rules[:count]
+		if count == 0 {
+			out.Code, out.Next = "INSPECTION_REPLY_INVALID", ""
+			return
+		}
+		out.Next = strconv.Itoa(index)
+	}
 }
 
 func (out *InspectionReply) readRules(rules []C.Rule, req InspectionRequest) {
@@ -182,7 +204,7 @@ func (out *InspectionReply) readRules(rules []C.Rule, req InspectionRequest) {
 			out.Next = strconv.Itoa(index)
 			return
 		}
-		out.Rules = append(out.Rules, InspectionRule{Index: index, Type: kind, Payload: inspectionText(payload, 2048), Proxy: inspectionText(target, 256)})
+		out.Rules = append(out.Rules, InspectionRule{Index: index, Type: kind, Payload: payload, Proxy: target})
 	}
 }
 
@@ -216,18 +238,8 @@ func (out *InspectionReply) readConnections(req InspectionRequest) {
 		if !inspectionMatches(query, target, network, info.Rule, info.RulePayload) && !inspectionMatches(query, info.Chain...) {
 			return true
 		}
-		length := len(info.Chain)
-		if length > 16 {
-			length = 16
-		}
-		chain := make([]string, length)
-		for i, hop := range info.Chain[:length] {
-			chain[i] = inspectionText(hop, 192)
-		}
-		if length < len(info.Chain) {
-			chain[length-1] = "…"
-		}
-		row := InspectionConnection{ID: id, Target: inspectionText(target, 768), Network: network, Rule: info.Rule, RulePayload: inspectionText(info.RulePayload, 768), Chain: chain,
+		chain := append([]string{}, info.Chain...)
+		row := InspectionConnection{ID: id, Target: target, Network: network, Rule: info.Rule, RulePayload: info.RulePayload, Chain: chain,
 			Upload: displayByteCounter(info.UploadTotal.Load()), Download: displayByteCounter(info.DownloadTotal.Load())}
 		index := sort.Search(len(rows), func(i int) bool { return rows[i].ID >= id })
 		if len(rows) < inspectionPageSize+1 {
