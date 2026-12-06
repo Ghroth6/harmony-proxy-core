@@ -4,9 +4,6 @@ package vpntun
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -45,12 +42,11 @@ func planProxyResources(home, configurationID string, raw *config.RawConfig) (ma
 	fileRoot := profile.ReferencedFileRoot(canonicalHome, configurationID)
 	locations := make(map[string]proxyResourceLocation, len(raw.ProxyProvider))
 	for name, entry := range raw.ProxyProvider {
-		source, err := json.Marshal([]any{configurationID, name, entry})
+		relative, err := profile.ProxyProviderCacheDirectory(configurationID, name, entry)
 		if err != nil {
 			return nil, false
 		}
-		digest := sha256.Sum256(source)
-		directory := filepath.Join(canonicalHome, "proxy-providers", hex.EncodeToString(digest[:]))
+		directory := filepath.Join(canonicalHome, relative)
 		location := proxyResourceLocation{fileRoot: fileRoot, policyPath: filepath.Join(directory, "policy")}
 		for key, field := range entry {
 			if strings.EqualFold(key, "type") && (field == "http" || field == "file") {

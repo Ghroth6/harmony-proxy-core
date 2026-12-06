@@ -202,27 +202,38 @@ func writeManagedAtomic(ctx context.Context, path string, write func(file *os.Fi
 }
 
 func readManagedCache(path string) ([]byte, managedMetadata, error) {
-	var metadata managedMetadata
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, metadata, err
+		return nil, managedMetadata{}, err
 	}
 	defer file.Close()
+	return decodeManagedCache(file)
+}
+
+// ReadManagedCacheBody validates a previously committed snapshot without
+// consulting its remote source.
+func ReadManagedCacheBody(reader io.Reader) ([]byte, error) {
+	body, _, err := decodeManagedCache(reader)
+	return body, err
+}
+
+func decodeManagedCache(reader io.Reader) ([]byte, managedMetadata, error) {
+	var metadata managedMetadata
 	var length uint32
-	if err := binary.Read(file, binary.BigEndian, &length); err != nil {
+	if err := binary.Read(reader, binary.BigEndian, &length); err != nil {
 		return nil, metadata, err
 	}
 	if length == 0 || length > managedHeaderLimit {
 		return nil, metadata, errors.New("invalid provider cache header")
 	}
 	header := make([]byte, length)
-	if _, err := io.ReadFull(file, header); err != nil {
+	if _, err := io.ReadFull(reader, header); err != nil {
 		return nil, metadata, err
 	}
 	if err := json.Unmarshal(header, &metadata); err != nil {
 		return nil, metadata, err
 	}
-	body, code := readManagedBody(file, managedBodyLimit)
+	body, code := readManagedBody(reader, managedBodyLimit)
 	if code != "" || metadata.Digest != cacheDigest(body) || metadata.UpdatedAt <= 0 {
 		return nil, metadata, errors.New("invalid provider cache body")
 	}

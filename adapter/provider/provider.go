@@ -385,6 +385,31 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 	return newProxiesParser(pdName, tunnel, filter, excludeFilter, excludeType, dialerProxy, override, ageSecretKey, false, nil)
 }
 
+// DecodeProxyList reads the source rows without constructing adapters.
+func DecodeProxyList(buf []byte, ageSecretKey string, scoped bool) ([]map[string]any, error) {
+	var err error
+	if scoped || ageSecretKey != "" {
+		buf, err = age.DecryptBytesScoped(buf, -1, ageSecretKey)
+	} else {
+		buf, err = age.DecryptBytes(buf)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("decrypt config error: %w", err)
+	}
+	var schema ProxySchema
+	if err := yaml.Unmarshal(buf, &schema); err != nil {
+		proxies, conversionErr := convert.ConvertsV2Ray(buf)
+		if conversionErr != nil {
+			return nil, fmt.Errorf("%w, %w", err, conversionErr)
+		}
+		schema.Proxies = proxies
+	}
+	if schema.Proxies == nil {
+		return nil, errors.New("file must have a `proxies` field")
+	}
+	return schema.Proxies, nil
+}
+
 func newProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string, scoped bool, admit func(map[string]any) error) (resource.Parser[[]C.Proxy], error) {
 	var excludeTypeArray []string
 	if excludeType != "" {
@@ -418,29 +443,9 @@ func newProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 	}
 
 	return func(buf []byte) (result []C.Proxy, parseErr error) {
-		schema := &ProxySchema{}
-
-		// decrypt config
-		var err error
-		if scoped || ageSecretKey != "" {
-			buf, err = age.DecryptBytesScoped(buf, -1, ageSecretKey)
-		} else {
-			buf, err = age.DecryptBytes(buf)
-		}
+		rows, err := DecodeProxyList(buf, ageSecretKey, scoped)
 		if err != nil {
-			return nil, fmt.Errorf("decrypt config error: %w", err)
-		}
-
-		if err := yaml.Unmarshal(buf, schema); err != nil {
-			proxies, err1 := convert.ConvertsV2Ray(buf)
-			if err1 != nil {
-				return nil, fmt.Errorf("%w, %w", err, err1)
-			}
-			schema.Proxies = proxies
-		}
-
-		if schema.Proxies == nil {
-			return nil, errors.New("file must have a `proxies` field")
+			return nil, err
 		}
 
 		proxies := []C.Proxy{}
@@ -454,7 +459,7 @@ func newProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 		proxiesSet := map[string]struct{}{}
 		for _, filterReg := range filterRegs {
 		LOOP1:
-			for idx, mapping := range schema.Proxies {
+			for idx, mapping := range rows {
 				if len(excludeTypeArray) > 0 {
 					mType, ok := mapping["type"]
 					if !ok {

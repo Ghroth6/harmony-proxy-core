@@ -3,6 +3,7 @@ package profile
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -82,6 +83,17 @@ func validProviderInterval(field any) bool {
 func ReferencedFileRoot(home, configurationID string) string {
 	digest := sha256.Sum256([]byte(configurationID))
 	return filepath.Join(home, "profile-resources", hex.EncodeToString(digest[:]), "providers")
+}
+
+// ProxyProviderCacheDirectory is relative to the app's private runtime home.
+// The whole source declaration participates in the cache identity.
+func ProxyProviderCacheDirectory(configurationID, name string, declaration map[string]any) (string, error) {
+	source, err := json.Marshal([]any{configurationID, name, declaration})
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(source)
+	return filepath.Join("proxy-providers", hex.EncodeToString(digest[:])), nil
 }
 
 // BindReferencedFile resolves the file declaration against the app's saved
