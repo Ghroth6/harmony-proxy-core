@@ -3,14 +3,13 @@ package dns
 import (
 	"context"
 	"fmt"
-	"github.com/metacubex/mihomo/component/resolver"
 	"net"
 	"runtime"
 	"sync"
-	"time"
 
 	"github.com/metacubex/mihomo/common/deque"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/metacubex/tls"
@@ -39,87 +38,55 @@ func (t *dnsOverTLS) Address() string {
 }
 
 func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
-	// miekg/dns ExchangeContext doesn't respond to context cancel.
-	// this is a workaround
-	type result struct {
-		msg *D.Msg
-		err error
-	}
-	ch := make(chan result, 1)
-
-	go func() {
-		var msg *D.Msg
-		var err error
-		defer func() { ch <- result{msg, err} }()
-		for { // retry loop; only retry when reusing old conn
-			err = ctx.Err() // check context first
-			if err != nil {
-				return
-			}
-
-			var conn net.Conn
-			isOldConn := true
-
-			if !t.disableReuse {
-				t.access.Lock()
-				if t.connections.Len() > 0 {
-					conn = t.connections.PopBack()
-				}
-				t.access.Unlock()
-			}
-
-			if conn == nil {
-				conn, err = t.dialContext(ctx)
-				if err != nil {
-					return
-				}
-				isOldConn = false
-			}
-
-			dClient := &D.Client{
-				UDPSize: 4096,
-				Timeout: 5 * time.Second,
-			}
-			dConn := &D.Conn{
-				Conn:    conn,
-				UDPSize: dClient.UDPSize,
-			}
-
-			msg, _, err = dClient.ExchangeWithConn(m, dConn)
-			if err != nil {
-				_ = conn.Close()
-				conn = nil
-				if isOldConn { // retry
-					continue
-				}
-				return
-			}
-
-			if !t.disableReuse {
-				t.access.Lock()
-				if t.connections.Len() >= maxOldDotConns {
-					oldConn := t.connections.PopFront()
-					go oldConn.Close() // close in a new goroutine, not blocking the current task
-				}
-				t.connections.PushBack(conn)
-				t.access.Unlock()
-			} else {
-				_ = conn.Close()
-			}
-			return
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-	}()
 
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case ret := <-ch:
-		return ret.msg, ret.err
+		var conn net.Conn
+		if !t.disableReuse {
+			t.access.Lock()
+			if t.connections.Len() > 0 {
+				conn = t.connections.PopBack()
+			}
+			t.access.Unlock()
+		}
+		reused := conn != nil
+		if !reused {
+			var err error
+			conn, err = t.dialContext(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		msg, err := exchangeOnConn(ctx, conn, m)
+		if err != nil {
+			_ = conn.Close()
+			if reused {
+				continue
+			}
+			return nil, err
+		}
+		if t.disableReuse {
+			_ = conn.Close()
+		} else {
+			var oldest net.Conn
+			t.access.Lock()
+			if t.connections.Len() >= maxOldDotConns {
+				oldest = t.connections.PopFront()
+			}
+			t.connections.PushBack(conn)
+			t.access.Unlock()
+			if oldest != nil {
+				_ = oldest.Close()
+			}
+		}
+		return msg, nil
 	}
 }
 
 func (t *dnsOverTLS) dialContext(ctx context.Context) (net.Conn, error) {
-	conn, err := t.dialer.DialContext(ctx, "tcp", net.JoinHostPort(t.host, t.port))
+	conn, err := dialExchangeConn(ctx, t.dialer, "tcp", net.JoinHostPort(t.host, t.port))
 	if err != nil {
 		return nil, err
 	}
@@ -146,13 +113,14 @@ func (t *dnsOverTLS) dialContext(ctx context.Context) (net.Conn, error) {
 }
 
 func (t *dnsOverTLS) ResetConnection() {
-	if !t.disableReuse {
-		t.access.Lock()
-		for t.connections.Len() > 0 {
-			oldConn := t.connections.PopFront()
-			go oldConn.Close() // close in a new goroutine, not blocking the current task
-		}
-		t.access.Unlock()
+	t.access.Lock()
+	var old []net.Conn
+	for t.connections.Len() > 0 {
+		old = append(old, t.connections.PopFront())
+	}
+	t.access.Unlock()
+	for _, conn := range old {
+		_ = conn.Close()
 	}
 }
 

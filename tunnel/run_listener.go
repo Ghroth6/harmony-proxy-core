@@ -30,7 +30,10 @@ func (l *runListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := l.run
+	return l.run.OwnConn(c)
+}
+
+func (r *Run) OwnConn(c net.Conn) (net.Conn, error) {
 	r.mu.Lock()
 	if r.ctx.Err() != nil {
 		r.mu.Unlock()
@@ -43,6 +46,9 @@ func (l *runListener) Accept() (net.Conn, error) {
 	r.mu.Unlock()
 	if tcp, ok := c.(*net.TCPConn); ok {
 		return &ownedTCP{tcp, socket}, nil
+	}
+	if p, ok := c.(net.PacketConn); ok {
+		return &ownedPacket{socket, p}, nil
 	}
 	return socket, nil
 }
@@ -73,6 +79,15 @@ func (s *ownedSocket) Close() error {
 	})
 	return s.err
 }
+
+// DNS clients use the packet interface to select datagram framing.
+type ownedPacket struct {
+	*ownedSocket
+	packet net.PacketConn
+}
+
+func (c *ownedPacket) ReadFrom(buf []byte) (int, net.Addr, error)   { return c.packet.ReadFrom(buf) }
+func (c *ownedPacket) WriteTo(buf []byte, to net.Addr) (int, error) { return c.packet.WriteTo(buf, to) }
 
 // Keep TCP half-closes and socket control available to the original protocol.
 type ownedTCP struct {

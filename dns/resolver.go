@@ -155,6 +155,8 @@ func (r *Resolver) ResolveECH(ctx context.Context, host string) ([]byte, error) 
 	return nil, errors.New("no ECH config found in DNS records")
 }
 
+type resolverRunKey struct{}
+
 type networkEpochKey struct{}
 
 type networkEpoch struct {
@@ -246,6 +248,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, key strin
 				return &D.Msg{MsgHdr: D.MsgHdr{Opcode: retryMax}}, context.Canceled
 			}
 			defer done()
+			base = context.WithValue(base, resolverRunKey{}, r.run)
 		}
 		if epoch.managed {
 			base = context.WithValue(base, networkEpochKey{}, epoch)

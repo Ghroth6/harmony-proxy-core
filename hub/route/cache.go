@@ -26,6 +26,10 @@ func flushFakeIPPool(w http.ResponseWriter, r *http.Request) {
 }
 
 func flushDnsCache(w http.ResponseWriter, r *http.Request) {
-	resolver.ClearCache()
+	// Complete both writes within the mobile controller's generation check.
+	if configured := resolver.DefaultResolver; configured != nil {
+		configured.ClearCache()
+	}
+	resolver.SystemResolver.ClearCache()
 	render.NoContent(w, r)
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -29,61 +30,44 @@ func (c *client) Address() string {
 }
 
 func (c *client) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
-	network := "udp"
-	if c.schema != "udp" {
-		network = "tcp"
-	}
-
 	addr := net.JoinHostPort(c.host, c.port)
-	conn, err := c.dialer.DialContext(ctx, network, addr)
+	exchange := func(network string) (*D.Msg, error) {
+		conn, err := dialExchangeConn(ctx, c.dialer, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		return exchangeOnConn(ctx, conn, m)
+	}
+	msg, err := exchange(c.schema)
+	if c.schema == "udp" && msg != nil && msg.Truncated {
+		log.Debugln("[DNS] Truncated reply from %s:%s for %s over UDP, retrying over TCP", c.host, c.port, m.Question[0].String())
+		return exchange("tcp")
+	}
+	return msg, err
+}
+
+func dialExchangeConn(ctx context.Context, d *dnsDialer, network, addr string) (net.Conn, error) {
+	conn, err := d.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
-
-	// miekg/dns ExchangeContext doesn't respond to context cancel.
-	// this is a workaround
-	type result struct {
-		msg *D.Msg
-		err error
+	if run, ok := ctx.Value(resolverRunKey{}).(C.RunWork); ok {
+		return run.OwnConn(conn)
 	}
-	ch := make(chan result, 1)
-	go func() {
-		dClient := &D.Client{
-			UDPSize: 4096,
-			Timeout: 5 * time.Second,
-		}
-		dConn := &D.Conn{
-			Conn:    conn,
-			UDPSize: dClient.UDPSize,
-		}
+	return conn, nil
+}
 
-		msg, _, err := dClient.ExchangeWithConn(m, dConn)
-
-		// Resolvers MUST resend queries over TCP if they receive a truncated UDP response (with TC=1 set)!
-		if msg != nil && msg.Truncated && network == "udp" {
-			network = "tcp"
-			log.Debugln("[DNS] Truncated reply from %s:%s for %s over UDP, retrying over TCP", c.host, c.port, m.Question[0].String())
-			var tcpConn net.Conn
-			tcpConn, err = c.dialer.DialContext(ctx, network, addr)
-			if err != nil {
-				ch <- result{msg, err}
-				return
-			}
-			defer tcpConn.Close()
-			dConn.Conn = tcpConn
-			msg, _, err = dClient.ExchangeWithConn(m, dConn)
-		}
-
-		ch <- result{msg, err}
-	}()
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case ret := <-ch:
-		return ret.msg, ret.err
+// miekg/dns uses I/O deadlines. Close this particular socket on cancellation
+// and join the interruption before returning or putting a TLS stream back.
+func exchangeOnConn(ctx context.Context, conn net.Conn, m *D.Msg) (reply *D.Msg, err error) {
+	if ctx.Done() != nil {
+		done := N.SetupContextForConn(ctx, conn)
+		defer done(&err)
 	}
+	client := &D.Client{UDPSize: 4096, Timeout: 5 * time.Second}
+	reply, _, err = client.ExchangeWithConn(m, &D.Conn{Conn: conn, UDPSize: client.UDPSize})
+	return reply, err
 }
 
 func (c *client) ResetConnection() {}

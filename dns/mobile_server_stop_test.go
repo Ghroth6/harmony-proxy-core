@@ -2,7 +2,9 @@ package dns
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -36,18 +38,36 @@ func (h *heldDNSHandler) ServeMsg(ctx context.Context, _ *D.Msg) (*D.Msg, error)
 	return nil, ctx.Err()
 }
 
+func reserveDNSPorts(t *testing.T) (net.Listener, net.PacketConn) {
+	t.Helper()
+	var tcp net.Listener
+	var udp net.PacketConn
+	var addr string
+	// Ephemeral port exclusions on Windows differ between TCP and UDP.
+	for i := 0; i < 24; i++ {
+		addr = fmt.Sprintf("127.0.0.1:%d", 20000+(os.Getpid()+i)%20000)
+		var err error
+		tcp, err = net.Listen("tcp4", addr)
+		if err != nil {
+			continue
+		}
+		udp, err = net.ListenPacket("udp4", addr)
+		if err == nil {
+			break
+		}
+		_ = tcp.Close()
+	}
+	if udp == nil {
+		t.Fatal("no loopback port available on both transports")
+	}
+	return tcp, udp
+}
+
 func TestMobileDNSReleasesBothPortsBeforeSlowHandlerRetires(t *testing.T) {
-	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	tcp, udp := reserveDNSPorts(t)
 	defer tcp.Close()
-	addr := tcp.Addr().String()
-	udp, err := net.ListenPacket("udp4", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer udp.Close()
+	addr := tcp.Addr().String()
 
 	h := &heldDNSHandler{make(chan struct{}), make(chan struct{}), make(chan struct{})}
 	var unblock sync.Once
