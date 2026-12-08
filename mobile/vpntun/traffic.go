@@ -69,9 +69,7 @@ func (e *Engine) Traffic(generation uint64) TrafficObservation {
 	outlet := reconcileOutlet(e.currentOutlet())
 	result.Sample = &TrafficSample{ElapsedMs: elapsed, UploadBytes: upBytes, DownloadBytes: downBytes, Outlet: outlet}
 	if resources := e.geoResources.Load(); resources != nil && resources.generation == generation {
-		if sources := resources.scope.LoadedOrigins(); len(sources) > 0 {
-			result.Sample.Geo = &GeoObservation{ProfileRevision: e.profileRevision, Sources: sources}
-		}
+		result.Sample.Geo = &GeoObservation{ProfileRevision: e.profileRevision, Sources: resources.scope.LoadedOrigins()}
 	}
 	return result
 }

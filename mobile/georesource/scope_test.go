@@ -9,8 +9,10 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/component/geodata/router"
 	C "github.com/metacubex/mihomo/constant"
@@ -315,5 +317,59 @@ func TestGeoIPAndBothMMDBReadersConsumeSelectedContent(t *testing.T) {
 	unused := install(georesource.GeoSite, siteData(t, "unused.example"))
 	if receipt := scope.Adopt(georesource.GeoSite, unused.Digest); receipt.State != "unused" {
 		t.Fatalf("unused database import was treated as active: %+v", receipt)
+	}
+}
+
+func TestLoadedOriginsKeepsCommittedReadersDuringAnotherAcquisition(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := georesource.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Import(ctx, georesource.GeoSite, bytes.NewReader(siteData(t, "known.example"))); err != nil {
+		t.Fatal(err)
+	}
+	started, resume := make(chan struct{}), make(chan struct{})
+	ip := ipData(t, "192.0.2.0")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-resume
+		w.Write(ip)
+	}))
+	defer origin.Close()
+	scope, err := georesource.NewScope(ctx, root, georesource.Settings{Loader: "standard", Matcher: "succinct",
+		Sources: map[georesource.Kind]string{georesource.GeoIP: origin.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scope.Close()
+	defer close(resume)
+	parse := georesource.Parser(scope, true)
+	if _, err := parse("GEOSITE", "TEST", "REJECT", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := parse("GEOIP", "TEST", "REJECT", nil, nil)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("acquisition never reached the server: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("acquisition never reached the server")
+	}
+	observed := make(chan []georesource.LoadedOrigin, 1)
+	go func() { observed <- scope.LoadedOrigins() }()
+	want := []georesource.LoadedOrigin{{Kind: georesource.GeoSite, Origin: "manual"}}
+	select {
+	case fromScope := <-observed:
+		if !slices.Equal(fromScope, want) {
+			t.Errorf("committed origins disappeared during acquisition: %+v", fromScope)
+		}
+	case <-time.After(time.Second):
+		t.Error("origin read blocked behind acquisition")
 	}
 }

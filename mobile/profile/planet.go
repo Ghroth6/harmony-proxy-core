@@ -119,7 +119,7 @@ func validReferencePath(name string) bool {
 }
 
 func readMaterialReference(scope MaterialScope, name string, maxBytes int64) ([]byte, error) {
-	if !filepath.IsAbs(scope.RuntimeHome) || scope.ConfigurationID == "" || len(scope.ConfigurationID) > 256 ||
+	if !validReferencePath(name) || !filepath.IsAbs(scope.RuntimeHome) || scope.ConfigurationID == "" || len(scope.ConfigurationID) > 256 ||
 		strings.ContainsFunc(scope.ConfigurationID, unicode.IsControl) {
 		return nil, fs.ErrInvalid
 	}
@@ -136,14 +136,9 @@ func readMaterialReference(scope MaterialScope, name string, maxBytes int64) ([]
 	if err != nil {
 		return nil, err
 	}
-	ownerInfo, err := root.Lstat(owner)
-	if err != nil || !ownerInfo.IsDir() {
-		return nil, fs.ErrInvalid
-	}
-	for parent := filepath.Dir(owner); parent != "."; parent = filepath.Dir(parent) {
-		if info, err := root.Lstat(parent); err != nil || !info.IsDir() {
-			return nil, fs.ErrInvalid
-		}
+	ownerInfo, err := readMaterialDirectory(root, owner)
+	if err != nil {
+		return nil, err
 	}
 	references, err := root.OpenRoot(owner)
 	if err != nil {
@@ -155,13 +150,14 @@ func readMaterialReference(scope MaterialScope, name string, maxBytes int64) ([]
 		return nil, fs.ErrInvalid
 	}
 	relative := filepath.FromSlash(name)
-	for parent := filepath.Dir(relative); parent != "."; parent = filepath.Dir(parent) {
-		if info, err := references.Lstat(parent); err != nil || !info.IsDir() {
-			return nil, fs.ErrInvalid
-		}
+	if _, err := readMaterialDirectory(references, filepath.Dir(relative)); err != nil {
+		return nil, err
 	}
 	info, err := references.Lstat(relative)
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
 		return nil, fs.ErrInvalid
 	}
 	file, err := references.Open(relative)
@@ -181,4 +177,21 @@ func readMaterialReference(scope MaterialScope, name string, maxBytes int64) ([]
 		return nil, fs.ErrInvalid
 	}
 	return data, err
+}
+
+func readMaterialDirectory(root *os.Root, relative string) (fs.FileInfo, error) {
+	current := "."
+	var info fs.FileInfo
+	for _, part := range strings.Split(filepath.ToSlash(relative), "/") {
+		current = filepath.Join(current, part)
+		var err error
+		info, err = root.Lstat(current)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, fs.ErrInvalid
+		}
+	}
+	return info, nil
 }

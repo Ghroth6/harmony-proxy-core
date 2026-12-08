@@ -131,3 +131,30 @@ func writePreviewCache(t *testing.T, home, id, name string, declaration map[stri
 	cache.Write(body)
 	writePreviewFile(t, filepath.Join(home, "proxy-providers", hex.EncodeToString(identity[:]), "resource"), cache.Bytes())
 }
+
+func TestPreviewSavedNodesExcludesUnselectableMembersAndReportsMissingFiles(t *testing.T) {
+	scope := profile.MaterialScope{RuntimeHome: t.TempDir(), ConfigurationID: "chosen"}
+	input := []byte(`proxies: [{name: Local, type: http}, {name: Suppressed, type: http}]
+proxy-groups:
+  - {name: Pick, type: select, proxies: [Local, Suppressed, DIRECT], exclude-filter: 'Suppressed'}
+  - {name: Skip direct, type: select, proxies: [Local, DIRECT], exclude-type: 'dIrEcT'}
+proxy-providers:
+  Missing: {type: file, path: ./nested/not-cached.yaml}
+  Invalid: {type: file, path: ../outside.yaml}
+`)
+	view, err := profile.PreviewSavedNodes(input, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(view.Groups[0].SelectableMembers, []string{"Local", "DIRECT"}) ||
+		!reflect.DeepEqual(view.Groups[1].SelectableMembers, []string{"Local"}) {
+		t.Errorf("unexpected selectable members: %+v", view.Groups)
+	}
+	want := []profile.SavedProvider{
+		{Name: "Invalid", State: "unavailable", Nodes: []string{}},
+		{Name: "Missing", State: "missing", Nodes: []string{}},
+	}
+	if !reflect.DeepEqual(view.Providers, want) {
+		t.Errorf("unexpected provider source results: %+v", view.Providers)
+	}
+}

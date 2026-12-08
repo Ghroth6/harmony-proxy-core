@@ -7,11 +7,14 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/component/resource"
 	"github.com/metacubex/mihomo/config"
+
+	"github.com/dlclark/regexp2"
 )
 
 type SavedNodes struct {
@@ -57,13 +60,7 @@ func PreviewSavedNodes(input []byte, scope MaterialScope) (SavedNodes, error) {
 		}
 	}
 	sort.Strings(view.RuleProviders)
-	known := map[string]bool{"DIRECT": true, "REJECT": true, "REJECT-DROP": true, "COMPATIBLE": true, "PASS": true, "PASS-RULE": true}
-	for _, name := range view.Nodes {
-		known[name] = true
-	}
-	for _, group := range raw.ProxyGroup {
-		known[textField(group, "name")] = true
-	}
+	memberTypes := savedMemberTypes(raw)
 	names := make([]string, 0, len(raw.ProxyProvider))
 	for name := range raw.ProxyProvider {
 		names = append(names, name)
@@ -74,7 +71,7 @@ func PreviewSavedNodes(input []byte, scope MaterialScope) (SavedNodes, error) {
 		if name == "" {
 			continue
 		}
-		fields, _ := providerFields(group)
+		fields, valid := providerFields(group)
 		sources := savedStrings(fields["use"])
 		if fields["include-all"] == true || fields["include-all-providers"] == true {
 			sources = names
@@ -82,12 +79,8 @@ func PreviewSavedNodes(input []byte, scope MaterialScope) (SavedNodes, error) {
 		groupType := textField(group, "type")
 		members := savedStrings(fields["proxies"])
 		selectable := []string{}
-		if view.StoreSelected && groupType == "select" {
-			for _, member := range members {
-				if member != name && known[member] {
-					selectable = append(selectable, member)
-				}
-			}
+		if view.StoreSelected && groupType == "select" && valid {
+			selectable = selectableSavedMembers(name, members, memberTypes, fields)
 		}
 		view.Groups = append(view.Groups, SavedGroup{Name: name, Type: groupType,
 			Members: members, SelectableMembers: selectable, Providers: sources})
@@ -104,6 +97,82 @@ func PreviewSavedNodes(input []byte, scope MaterialScope) (SavedNodes, error) {
 		view.Providers = append(view.Providers, SavedProvider{Name: name, State: state, Nodes: savedProxyNames(rows)})
 	}
 	return view, nil
+}
+
+// Match the adapter type strings used by the runtime's group exclusion.
+func savedMemberTypes(raw *config.RawConfig) map[string]string {
+	types := map[string]string{
+		"DIRECT": "Direct", "REJECT": "Reject", "REJECT-DROP": "RejectDrop",
+		"COMPATIBLE": "Compatible", "PASS": "Pass", "PASS-RULE": "PassRule",
+	}
+	for _, proxy := range raw.Proxy {
+		name := textField(proxy, "name")
+		switch declared := textField(proxy, "type"); declared {
+		case "ss":
+			types[name] = "Shadowsocks"
+		case "ssr":
+			types[name] = "ShadowsocksR"
+		case "gost-relay":
+			types[name] = "GostRelay"
+		case "socks5", "http", "vmess", "vless", "snell", "trojan", "hysteria", "hysteria2",
+			"wireguard", "tuic", "shadowquic", "direct", "dns", "reject", "rematch",
+			"ssh", "mieru", "anytls", "sudoku", "masque", "trusttunnel", "openvpn", "tailscale", "zerotier", "easytier":
+			types[name] = declared
+		default:
+			types[name] = ""
+		}
+	}
+	for _, group := range raw.ProxyGroup {
+		name := textField(group, "name")
+		switch declared := textField(group, "type"); declared {
+		case "select":
+			types[name] = "Selector"
+		case "url-test":
+			types[name] = "URLTest"
+		case "load-balance":
+			types[name] = "LoadBalance"
+		case "fallback", "relay":
+			types[name] = declared
+		default:
+			types[name] = ""
+		}
+	}
+	return types
+}
+
+func selectableSavedMembers(group string, members []string, memberTypes map[string]string, fields map[string]any) []string {
+	selectable := []string{}
+	var excludes []*regexp2.Regexp
+	if value := textField(fields, "exclude-filter"); value != "" {
+		for _, pattern := range strings.Split(value, "`") {
+			filter, err := regexp2.Compile(pattern, regexp2.None)
+			if err != nil {
+				return selectable
+			}
+			filter.MatchTimeout = 25 * time.Millisecond
+			excludes = append(excludes, filter)
+		}
+	}
+	excludedTypes := strings.Split(textField(fields, "exclude-type"), "|")
+memberLoop:
+	for _, member := range members {
+		kind, known := memberTypes[member]
+		if member == group || !known {
+			continue
+		}
+		for _, excludedType := range excludedTypes {
+			if excludedType != "" && (kind == "" || strings.EqualFold(kind, excludedType)) {
+				continue memberLoop
+			}
+		}
+		for _, exclude := range excludes {
+			if matches, err := exclude.MatchString(member); matches || err != nil {
+				continue memberLoop
+			}
+		}
+		selectable = append(selectable, member)
+	}
+	return selectable
 }
 
 func savedProxyNames(rows []map[string]any) []string {
@@ -145,7 +214,8 @@ func savedProviderRows(scope MaterialScope, name string, declaration map[string]
 		}
 		return rows, nil
 	case "file":
-		body, err = readMaterialReference(scope, textField(fields, "path"), 32<<20)
+		name := strings.TrimPrefix(textField(fields, "path"), "./")
+		body, err = readMaterialReference(scope, name, 32<<20)
 	case "http":
 		body, err = readSavedProxyCache(scope, name, declaration)
 	default:

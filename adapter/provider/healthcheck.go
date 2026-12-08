@@ -51,10 +51,16 @@ type HealthTargetResult struct {
 }
 
 type healthTest struct {
-	target        HealthTarget
-	expected      utils.IntRanges[uint16]
-	filters       []string
-	recordHistory bool
+	target   HealthTarget
+	expected utils.IntRanges[uint16]
+	filters  []string
+	history  []healthHistory
+	members  []C.Proxy
+}
+
+type healthHistory struct {
+	url    string
+	filter *regexp2.Regexp
 }
 
 type healthTargetKey struct{ url, expectedStatus string }
@@ -228,7 +234,7 @@ func (hc *HealthCheck) targetsLocked() []healthTest {
 		}
 		sort.Strings(filters)
 		tests = append(tests, healthTest{target: HealthTarget{URL: url, TimeoutMs: hc.timeout.Milliseconds(),
-			ExpectedStatus: expected.String()}, expected: expected, filters: filters, recordHistory: true})
+			ExpectedStatus: expected.String()}, expected: expected, filters: filters})
 	}
 	add(hc.url, hc.expectedStatus, nil)
 	urls := make([]string, 0, len(hc.extra))
@@ -247,13 +253,14 @@ func (hc *HealthCheck) allTargetsLocked() []healthTest {
 	if len(hc.proxies) == 0 {
 		return nil
 	}
-	// A provider keeps one routing history per URL. Supplementary predicates
-	// still run and report outcomes without replacing that shared history.
-	primary := make(map[string]healthTest)
+	// The scheduler already chooses one predicate per exact URL. Equivalent
+	// requests can share a measurement while each exact routing key keeps it.
+	history := make(map[healthTargetKey][]healthHistory)
 	for _, test := range hc.targetsLocked() {
 		key := canonicalHealthKey(test.target.URL, test.expected)
-		if _, found := primary[key.url]; !found {
-			primary[key.url] = test
+		filter, err := healthMemberFilter(test.filters)
+		if key.url != "" && err == nil {
+			history[key] = append(history[key], healthHistory{url: test.target.URL, filter: filter})
 		}
 	}
 	keys := make([]healthTargetKey, 0, len(hc.registrations))
@@ -270,26 +277,80 @@ func (hc *HealthCheck) allTargetsLocked() []healthTest {
 	for _, key := range keys {
 		registration := hc.registrations[key]
 		target := HealthTarget{URL: registration.url, TimeoutMs: hc.timeout.Milliseconds(), ExpectedStatus: key.expectedStatus}
-		route := primary[key.url]
-		updateHistory := route.target.URL != "" && canonicalHealthKey(route.target.URL, route.expected) == key
-		if updateHistory {
-			target.URL = route.target.URL
+		routes := history[key]
+		if len(routes) != 0 {
+			target.URL = routes[0].url
 		}
 		filters := make([]string, 0, len(registration.option.filters))
 		for filter := range registration.option.filters {
 			filters = append(filters, filter)
 		}
 		sort.Strings(filters)
-		tests = append(tests, healthTest{target: target, expected: registration.option.expectedStatus, filters: filters, recordHistory: updateHistory})
+		filter, err := healthMemberFilter(filters)
+		if err != nil {
+			log.Warnln("Health check filter is invalid")
+			continue
+		}
+		members := healthMembers(hc.proxies, filter, routes)
+		if len(members) != 0 {
+			tests = append(tests, healthTest{target: target, expected: registration.option.expectedStatus, history: routes, members: members})
+		}
 	}
 	return tests
+}
+
+func healthMemberFilter(filters []string) (*regexp2.Regexp, error) {
+	if len(filters) == 0 {
+		return nil, nil
+	}
+	filter, err := regexp2.Compile(strings.Join(filters, "|"), regexp2.None)
+	if err == nil {
+		filter.MatchTimeout = 25 * time.Millisecond
+	}
+	return filter, err
+}
+
+func matchesHealthFilter(filter *regexp2.Regexp, name string) bool {
+	if filter == nil {
+		return true
+	}
+	match, _ := filter.MatchString(name)
+	return match
+}
+
+func healthMembers(proxies []C.Proxy, filter *regexp2.Regexp, routes []healthHistory) []C.Proxy {
+	members := make([]C.Proxy, 0, len(proxies))
+	for _, proxy := range proxies {
+		name := proxy.Name()
+		matchesRoute := slices.ContainsFunc(routes, func(route healthHistory) bool {
+			return matchesHealthFilter(route.filter, name)
+		})
+		if matchesRoute || matchesHealthFilter(filter, name) {
+			members = append(members, proxy)
+		}
+	}
+	return members
 }
 
 func (hc *HealthCheck) planLocked(all bool) []healthTest {
 	if all {
 		return hc.allTargetsLocked()
 	}
-	return hc.targetsLocked()
+	tests := hc.targetsLocked()
+	planned := make([]healthTest, 0, len(tests))
+	for _, test := range tests {
+		filter, err := healthMemberFilter(test.filters)
+		if err != nil {
+			log.Warnln("Health check filter is invalid")
+			continue
+		}
+		test.members = healthMembers(hc.proxies, filter, nil)
+		if len(test.members) != 0 {
+			test.history = []healthHistory{{url: test.target.URL, filter: filter}}
+			planned = append(planned, test)
+		}
+	}
+	return planned
 }
 
 func (hc *HealthCheck) targets(all bool) []HealthTarget {
@@ -312,9 +373,8 @@ func (hc *HealthCheck) run(ctx context.Context, observed, all bool) []HealthTarg
 	}
 	hc.mu.Lock()
 	tests := hc.planLocked(all)
-	proxies := slices.Clone(hc.proxies)
 	hc.mu.Unlock()
-	if len(proxies) == 0 {
+	if len(tests) == 0 {
 		return nil
 	}
 	id := utils.NewUUIDV4().String()
@@ -327,23 +387,7 @@ func (hc *HealthCheck) run(ctx context.Context, observed, all bool) []HealthTarg
 		result := &results[index]
 		result.HealthTarget = test.target
 		result.Members = []HealthMemberResult{}
-		var filter *regexp2.Regexp
-		if len(test.filters) != 0 {
-			var err error
-			filter, err = regexp2.Compile(strings.Join(test.filters, "|"), regexp2.None)
-			if err != nil {
-				log.Warnln("Health check filter is invalid")
-				continue
-			}
-		}
-		members := make([]C.Proxy, 0, len(proxies))
-		for _, proxy := range proxies {
-			if filter == nil {
-				members = append(members, proxy)
-			} else if match, _ := filter.MatchString(proxy.Name()); match {
-				members = append(members, proxy)
-			}
-		}
+		members := test.members
 		if observed {
 			result.Members = make([]HealthMemberResult, len(members))
 		}
@@ -378,17 +422,20 @@ func (hc *HealthCheck) run(ctx context.Context, observed, all bool) []HealthTarg
 func observeHealth(ctx context.Context, proxy C.Proxy, test healthTest) HealthMemberResult {
 	out := HealthMemberResult{Name: proxy.Name(), State: "failed"}
 	tester, ok := proxy.(interface {
-		URLTestWithResult(context.Context, string, utils.IntRanges[uint16]) (adapter.URLTestResult, error)
+		RecordURLTest(context.Context, []string, adapter.URLTestResult, error)
 		ProbeURLTest(context.Context, string, utils.IntRanges[uint16]) (adapter.URLTestResult, error)
 	})
 	if !ok {
 		return out
 	}
-	probe := tester.URLTestWithResult
-	if !test.recordHistory {
-		probe = tester.ProbeURLTest
+	result, err := tester.ProbeURLTest(ctx, test.target.URL, test.expected)
+	var historyURLs []string
+	for _, route := range test.history {
+		if matchesHealthFilter(route.filter, out.Name) {
+			historyURLs = append(historyURLs, route.url)
+		}
 	}
-	result, err := probe(ctx, test.target.URL, test.expected)
+	tester.RecordURLTest(ctx, historyURLs, result, err)
 	if errors.Is(ctx.Err(), context.Canceled) {
 		out.State = "cancelled"
 		return out

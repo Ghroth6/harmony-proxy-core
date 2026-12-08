@@ -60,6 +60,7 @@ proxy-groups:
   - {name: Same, type: select, use: [managed], url: 'ORIGIN/shared#group', expected-status: '204-205'}
   - {name: Different, type: select, use: [managed], url: 'ORIGIN/shared', expected-status: 418}
   - {name: HiddenOther, type: select, hidden: true, use: [managed], url: 'ORIGIN/other', expected-status: 204}
+  - {name: FilteredOut, type: select, use: [managed], filter: '^No matches$', url: 'ORIGIN/skipped', expected-status: 204}
   - {name: CoreDefault, type: select, proxies: [REJECT]}
 rules: ['MATCH,Same']
 `, "ORIGIN", origin.URL))
@@ -94,6 +95,13 @@ rules: ['MATCH,Same']
 			t.Fatalf("unexpected health result: %+v", target)
 		}
 		delete(want, key)
+	}
+	for _, group := range done.Groups {
+		if group.Name == "Same" || group.Name == "Different" {
+			if len(group.Members) != 1 || group.Members[0].DelayMs == nil || group.Members[0].DelayFailed {
+				t.Errorf("routing history should use the successful predicate at %s: %+v", group.Name, group)
+			}
+		}
 	}
 	if shared.Load() != 3 || other.Load() != 1 {
 		t.Fatalf("unexpected HTTP requests: shared=%d, distinct=%d", shared.Load(), other.Load())

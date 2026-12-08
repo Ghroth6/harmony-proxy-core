@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/geodata"
@@ -55,6 +56,7 @@ type Scope struct {
 	root     string
 	settings Settings
 	loaded   map[Kind]Asset
+	origins  atomic.Pointer[[]LoadedOrigin]
 	leases   map[Kind]*os.File
 	data     *geodata.Prepared
 }
@@ -71,6 +73,7 @@ func (s *Scope) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := s.data.Close()
+	s.origins.Store(nil)
 	for kind, lease := range s.leases {
 		err = errors.Join(err, lease.Close())
 		delete(s.leases, kind)
@@ -201,8 +204,8 @@ func (s *Scope) acquire(kind Kind, selector string) error {
 	if err := checkMatcher(s.data, kind, selector); err != nil {
 		return err
 	}
-	s.loaded[kind] = asset
 	s.leases[kind] = lease
+	s.setLoaded(kind, asset)
 	return nil
 }
 
@@ -211,20 +214,25 @@ type LoadedOrigin struct {
 	Origin string `json:"origin"`
 }
 
-// LoadedOrigins reports readers already adopted by this scope. It never
-// acquires a dataset or waits for an in-progress acquisition.
+// LoadedOrigins reports the last committed readers for this scope while
+// an acquisition or replacement is in progress.
 func (s *Scope) LoadedOrigins() []LoadedOrigin {
-	if !s.mu.TryLock() {
-		return nil
+	current := s.origins.Load()
+	if current == nil {
+		return []LoadedOrigin{}
 	}
-	defer s.mu.Unlock()
-	var origins []LoadedOrigin
+	return slices.Clone(*current)
+}
+
+func (s *Scope) setLoaded(kind Kind, asset Asset) {
+	s.loaded[kind] = asset
+	origins := make([]LoadedOrigin, 0, len(s.loaded))
 	for _, kind := range []Kind{GeoIP, GeoSite, Country, ASN} {
 		if asset, loaded := s.loaded[kind]; loaded {
 			origins = append(origins, LoadedOrigin{Kind: kind, Origin: asset.Origin})
 		}
 	}
-	return origins
+	s.origins.Store(&origins)
 }
 
 type Adoption struct {
@@ -266,7 +274,7 @@ func (s *Scope) Restore(kind Kind, digest string) Adoption {
 				return err
 			})
 			if err == nil {
-				s.loaded[kind] = fallback
+				s.setLoaded(kind, fallback)
 				receipt.Asset = fallback
 				receipt.State = "applied"
 				return receipt
@@ -313,7 +321,7 @@ func (s *Scope) Adopt(kind Kind, digest string) Adoption {
 		receipt.Code = ErrMatcher.Error()
 		return receipt
 	}
-	s.loaded[kind] = asset
+	s.setLoaded(kind, asset)
 	receipt.State = "applied"
 	return receipt
 }

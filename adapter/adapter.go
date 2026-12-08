@@ -179,51 +179,48 @@ type URLTestResult struct {
 // URLTestWithResult reports the same upstream operation's HTTP result. A
 // deliberately cancelled probe leaves the previous observations in place.
 func (p *Proxy) URLTestWithResult(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (URLTestResult, error) {
-	return p.urlTestWithResult(ctx, url, expectedStatus, true)
+	result, err := p.ProbeURLTest(ctx, url, expectedStatus)
+	p.RecordURLTest(ctx, []string{url}, result, err)
+	return result, err
 }
 
-// ProbeURLTest observes the outcome without replacing the routing history for this URL.
-func (p *Proxy) ProbeURLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (URLTestResult, error) {
-	return p.urlTestWithResult(ctx, url, expectedStatus, false)
-}
-
-func (p *Proxy) urlTestWithResult(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16], recordHistory bool) (result URLTestResult, err error) {
-	defer func() {
-		if !recordHistory || errors.Is(ctx.Err(), context.Canceled) {
-			return
-		}
-		alive := err == nil
-		record := C.DelayHistory{Time: localtime.At(time.Now())}
-		if alive {
-			record.Delay = result.Delay
-		}
-
-		p.alive.Store(alive)
-		p.history.Put(record)
-		if p.history.Len() > defaultHistoriesNum {
-			p.history.Pop()
-		}
-
+// RecordURLTest applies one probe result to the exact configured URL keys
+// selected by the caller. The shared proxy history gets one sample.
+func (p *Proxy) RecordURLTest(ctx context.Context, urls []string, result URLTestResult, err error) {
+	if len(urls) == 0 || errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
+	alive := err == nil
+	record := C.DelayHistory{Time: localtime.At(time.Now())}
+	if alive {
+		record.Delay = result.Delay
+	}
+	p.alive.Store(alive)
+	p.history.Put(record)
+	if p.history.Len() > defaultHistoriesNum {
+		p.history.Pop()
+	}
+	if !result.Accepted {
+		record.Delay = 0
+		alive = false
+	}
+	for _, url := range urls {
 		state, _ := p.extra.LoadOrStoreFn(url, func() *internalProxyState {
 			return &internalProxyState{
 				history: queue.New[C.DelayHistory](defaultHistoriesNum),
 				alive:   atomic.NewBool(true),
 			}
 		})
-
-		if !result.Accepted {
-			record.Delay = 0
-			alive = false
-		}
-
 		state.alive.Store(alive)
 		state.history.Put(record)
 		if state.history.Len() > defaultHistoriesNum {
 			state.history.Pop()
 		}
+	}
+}
 
-	}()
-
+// ProbeURLTest observes the outcome without replacing the routing history for this URL.
+func (p *Proxy) ProbeURLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (result URLTestResult, err error) {
 	unifiedDelay := UnifiedDelay.Load()
 
 	addr, err := urlToMetadata(url)
