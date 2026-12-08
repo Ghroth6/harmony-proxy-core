@@ -18,6 +18,7 @@ import (
 )
 
 var ErrMatcher = errors.New("GEO_MATCHER_UNAVAILABLE")
+var errFallbackMissing = errors.New("GEO_FALLBACK_MISSING")
 
 type downloadFailure struct{ code string }
 
@@ -28,7 +29,7 @@ func RuntimeCode(err error) string {
 	if errors.As(err, &transfer) {
 		return transfer.code
 	}
-	for _, failure := range []error{ErrRead, ErrWrite, ErrFormat, ErrSource, ErrMatcher, ErrConsentStale, ErrRunChanged, ErrSavedChanged, ErrMissing} {
+	for _, failure := range []error{ErrRead, ErrWrite, ErrFormat, ErrSource, ErrMatcher, errFallbackMissing, ErrConsentStale, ErrRunChanged, ErrSavedChanged, ErrMissing} {
 		if errors.Is(err, failure) {
 			return failure.Error()
 		}
@@ -37,11 +38,12 @@ func RuntimeCode(err error) string {
 }
 
 type Settings struct {
-	Owner   string
-	Sources map[Kind]string
-	Loader  string
-	Matcher string
-	DATMode bool
+	Owner           string
+	Sources         map[Kind]string
+	Loader          string
+	Matcher         string
+	DATMode         bool
+	PackagedSources []Kind
 }
 
 // Scope owns the readers used by a single actual configuration. Rule
@@ -204,10 +206,32 @@ func (s *Scope) acquire(kind Kind, selector string) error {
 	return nil
 }
 
+type LoadedOrigin struct {
+	Kind   Kind   `json:"kind"`
+	Origin string `json:"origin"`
+}
+
+// LoadedOrigins reports readers already adopted by this scope. It never
+// acquires a dataset or waits for an in-progress acquisition.
+func (s *Scope) LoadedOrigins() []LoadedOrigin {
+	if !s.mu.TryLock() {
+		return nil
+	}
+	defer s.mu.Unlock()
+	var origins []LoadedOrigin
+	for _, kind := range []Kind{GeoIP, GeoSite, Country, ASN} {
+		if asset, loaded := s.loaded[kind]; loaded {
+			origins = append(origins, LoadedOrigin{Kind: kind, Origin: asset.Origin})
+		}
+	}
+	return origins
+}
+
 type Adoption struct {
-	State string `json:"state"`
-	Code  string `json:"code"`
-	Asset Asset  `json:"asset"`
+	State          string `json:"state"`
+	Code           string `json:"code"`
+	Asset          Asset  `json:"asset"`
+	CanSeedPackage bool   `json:"canSeedPackage,omitempty"`
 }
 
 func (s *Scope) Restore(kind Kind, digest string) Adoption {
@@ -228,6 +252,9 @@ func (s *Scope) Restore(kind Kind, digest string) Adoption {
 			var fallback Asset
 			_, err = store.restore(s.ctx, kind, digest, func(commit func() error) error {
 				asset, data, err := store.fallback(kind, s.settings.Sources[kind])
+				if errors.Is(err, ErrMissing) {
+					return errFallbackMissing
+				}
 				if err != nil {
 					return err
 				}
@@ -249,6 +276,8 @@ func (s *Scope) Restore(kind Kind, digest string) Adoption {
 	receipt.Code = RuntimeCode(err)
 	if s.ctx.Err() != nil {
 		receipt.Code = ErrRunChanged.Error()
+	} else if errors.Is(err, errFallbackMissing) {
+		receipt.CanSeedPackage = slices.Contains(s.settings.PackagedSources, kind)
 	}
 	return receipt
 }

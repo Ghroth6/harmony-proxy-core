@@ -130,7 +130,8 @@ func TestRestoreManualKeepsOtherKindsAndSwitchesOnlyAfterFallbackIsUsable(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	settings := georesource.Settings{Loader: "standard", Matcher: "succinct", Sources: map[georesource.Kind]string{georesource.GeoSite: source}}
+	settings := georesource.Settings{Loader: "standard", Matcher: "succinct", PackagedSources: []georesource.Kind{georesource.GeoSite},
+		Sources: map[georesource.Kind]string{georesource.GeoSite: source}}
 	scope, err := georesource.NewScope(ctx, root, settings)
 	if err != nil {
 		t.Fatal(err)
@@ -141,10 +142,14 @@ func TestRestoreManualKeepsOtherKindsAndSwitchesOnlyAfterFallbackIsUsable(t *tes
 		t.Fatal(err)
 	}
 	match := func(host string) bool { ok, _ := rule.Match(&C.Metadata{Host: host}, C.RuleMatchHelper{}); return ok }
+	if origins := scope.LoadedOrigins(); len(origins) != 1 || origins[0].Kind != georesource.GeoSite || origins[0].Origin != "manual" {
+		t.Fatalf("only the actual GeoSite matcher is loaded: %+v", origins)
+	}
 	if _, err = store.Restore(ctx, georesource.GeoSite, manual.Digest); !errors.Is(err, georesource.ErrRunChanged) {
 		t.Fatalf("unconnected UI touched active matcher: %v", err)
 	}
-	if got := scope.Restore(georesource.GeoSite, manual.Digest); got.Code != georesource.ErrMissing.Error() || !match("manual.example") {
+	if got := scope.Restore(georesource.GeoSite, manual.Digest); got.Code != "GEO_FALLBACK_MISSING" ||
+		!got.CanSeedPackage || !match("manual.example") {
 		t.Fatalf("missing fallback: %+v", got)
 	}
 	bad, err := proto.Marshal(&router.GeoSiteList{Entry: []*router.GeoSite{{CountryCode: "OTHER", Domain: []*router.Domain{{Type: router.Domain_Domain, Value: "other.example"}}}}})
@@ -167,6 +172,12 @@ func TestRestoreManualKeepsOtherKindsAndSwitchesOnlyAfterFallbackIsUsable(t *tes
 	}
 	if got := scope.Restore(georesource.GeoSite, manual.Digest); got.State != "applied" || got.Asset != fallback || !match("fallback.example") || match("manual.example") {
 		t.Fatalf("real matcher: %+v", got)
+	}
+	if got := scope.Restore(georesource.GeoSite, manual.Digest); got.Code != "GEO_MISSING" || got.CanSeedPackage {
+		t.Fatalf("missing saved file was reported as missing fallback: %+v", got)
+	}
+	if origins := scope.LoadedOrigins(); len(origins) != 1 || origins[0].Kind != georesource.GeoSite || origins[0].Origin != "package" {
+		t.Fatalf("restored matcher provenance: %+v", origins)
 	}
 	reopened, err := georesource.NewStore(root)
 	if err != nil {

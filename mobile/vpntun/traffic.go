@@ -5,14 +5,21 @@ package vpntun
 import (
 	"time"
 
+	"github.com/metacubex/mihomo/mobile/georesource"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 type TrafficSample struct {
-	ElapsedMs     int64  `json:"elapsedMs"`
-	UploadBytes   int64  `json:"uploadBytes"`
-	DownloadBytes int64  `json:"downloadBytes"`
-	Outlet        Outlet `json:"outlet"`
+	ElapsedMs     int64           `json:"elapsedMs"`
+	UploadBytes   int64           `json:"uploadBytes"`
+	DownloadBytes int64           `json:"downloadBytes"`
+	Outlet        Outlet          `json:"outlet"`
+	Geo           *GeoObservation `json:"geo,omitempty"`
+}
+
+type GeoObservation struct {
+	ProfileRevision uint64                     `json:"profileRevision"`
+	Sources         []georesource.LoadedOrigin `json:"sources"`
 }
 
 type TrafficObservation struct {
@@ -61,5 +68,10 @@ func (e *Engine) Traffic(generation uint64) TrafficObservation {
 	result.Code = ""
 	outlet := reconcileOutlet(e.currentOutlet())
 	result.Sample = &TrafficSample{ElapsedMs: elapsed, UploadBytes: upBytes, DownloadBytes: downBytes, Outlet: outlet}
+	if resources := e.geoResources.Load(); resources != nil && resources.generation == generation {
+		if sources := resources.scope.LoadedOrigins(); len(sources) > 0 {
+			result.Sample.Geo = &GeoObservation{ProfileRevision: e.profileRevision, Sources: sources}
+		}
+	}
 	return result
 }

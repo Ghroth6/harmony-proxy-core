@@ -8,7 +8,7 @@ import (
 
 func GeoSettings(raw *config.RawConfig) georesource.Settings {
 	return georesource.Settings{Loader: raw.GeodataLoader, Matcher: raw.GeositeMatcher, DATMode: raw.GeodataMode,
-		Sources: map[georesource.Kind]string{
+		PackagedSources: packagedGeoSources(raw), Sources: map[georesource.Kind]string{
 			georesource.GeoIP: raw.GeoXUrl.GeoIp, georesource.GeoSite: raw.GeoXUrl.GeoSite,
 			georesource.Country: raw.GeoXUrl.Mmdb, georesource.ASN: raw.GeoXUrl.ASN,
 		}}
@@ -25,12 +25,22 @@ func planGeo(raw *config.RawConfig) func() []georesource.Kind {
 	}
 	return func() []georesource.Kind {
 		var packageGeo []georesource.Kind
-		if required[georesource.Country] && raw.GeoXUrl.Mmdb == config.DefaultCountryGeoURL {
-			packageGeo = append(packageGeo, georesource.Country)
-		}
-		if required[georesource.GeoSite] && raw.GeoXUrl.GeoSite == config.DefaultSiteGeoURL {
-			packageGeo = append(packageGeo, georesource.GeoSite)
+		for _, kind := range packagedGeoSources(raw) {
+			if required[kind] {
+				packageGeo = append(packageGeo, kind)
+			}
 		}
 		return packageGeo
 	}
+}
+
+func packagedGeoSources(raw *config.RawConfig) []georesource.Kind {
+	var kinds []georesource.Kind
+	if raw.GeoXUrl.Mmdb == config.DefaultCountryGeoURL {
+		kinds = append(kinds, georesource.Country)
+	}
+	if raw.GeoXUrl.GeoSite == config.DefaultSiteGeoURL {
+		kinds = append(kinds, georesource.GeoSite)
+	}
+	return kinds
 }

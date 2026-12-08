@@ -27,6 +27,7 @@ int32_t cb_proxy_start_v1(uint64_t generation,
 int32_t cb_vpn_stop_v1(uint64_t generation, uint8_t **output, uint32_t *output_size);
 int32_t cb_vpn_query_v1(uint64_t generation, uint8_t **output, uint32_t *output_size);
 // A running sample reports tracked bytes and monotonic elapsed milliseconds; unavailable has no sample.
+// The optional geo observation carries only already-loaded kinds and origins for the active profile revision.
 int32_t cb_run_traffic_v1(uint64_t generation, uint8_t **output, uint32_t *output_size);
 // Same-run replacement for either mode. The first running configuration has
 // profile revision 1. Only an applied receipt advances the revision. A

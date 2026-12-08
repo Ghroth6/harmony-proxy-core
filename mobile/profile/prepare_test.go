@@ -6,12 +6,26 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 
+	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/mobile/georesource"
 	"github.com/metacubex/mihomo/mobile/profile"
 )
+
+func TestGeoUsesPackageOnlyForItsExactConfiguredSource(t *testing.T) {
+	raw := config.DefaultRawConfig()
+	if got := profile.GeoSettings(raw).PackagedSources; !slices.Equal(got, []georesource.Kind{georesource.Country, georesource.GeoSite}) {
+		t.Fatalf("bundled default sources: %v", got)
+	}
+	raw.GeoXUrl.GeoSite = "https://geo.example/site"
+	if got := profile.GeoSettings(raw).PackagedSources; !slices.Equal(got, []georesource.Kind{georesource.Country}) {
+		t.Fatalf("custom source incorrectly has bundled fallback: %v", got)
+	}
+}
 
 func TestPrepareChecksActualRuleReferencesInItsOwnDirectory(t *testing.T) {
 	root := t.TempDir()

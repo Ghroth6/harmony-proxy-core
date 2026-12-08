@@ -23,6 +23,9 @@ int32_t cb_geo_file_v1(uint8_t *data, uint32_t size,
 // Requests the actual running generation and profile revision to adopt the
 // exact manually saved digest. The receipt distinguishes unused and applied.
 // With action=restore the same run identity guards removal and live fallback.
+// GEO_FALLBACK_MISSING means the live matcher has no stored replacement for
+// its actual source. The manual file remains saved. canSeedPackage identifies
+// an exact package-eligible source without exposing its URL.
 // The caller frees both kinds of receipts with cb_free_v1.
 int32_t cb_geo_adopt_v1(uint8_t *input, uint32_t input_size,
     uint8_t *operation, uint32_t operation_size,
