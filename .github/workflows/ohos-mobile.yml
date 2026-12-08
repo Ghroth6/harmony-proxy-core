@@ -1,0 +1,26 @@
+name: OHOS mobile regression tests
+
+on:
+  push:
+    branches: [codex/ohos-adaptation]
+  pull_request:
+    branches: [codex/ohos-adaptation]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version: '1.24.5'
+      - name: Run mobile and shutdown regression tests
+        run: >-
+          go test -tags with_gvisor -count=1
+          ./mobile/... ./dns ./listener ./hub/route ./component/fakeip ./ntp/ntp ./tunnel
