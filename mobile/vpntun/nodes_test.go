@@ -192,11 +192,13 @@ rules: ['MATCH,Pick']
 
 type nodeStore struct {
 	profiles map[string]map[string]string
+	reads    int
 	writes   int
 	fail     bool
 }
 
 func (s *nodeStore) Read(_, profile string) (map[string]string, error) {
+	s.reads++
 	return maps.Clone(s.profiles[profile]), nil
 }
 
@@ -271,5 +273,55 @@ func assertEchoClosed(t *testing.T, conn net.Conn) {
 		t.Fatal("related prior connection remained open")
 	} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
 		t.Fatalf("related connection did not settle: %v", timeout)
+	}
+}
+
+func TestProfileStoreSelectedPausesSavedPreferences(t *testing.T) {
+	home := vpnTestHome(t)
+	if home == "" {
+		return
+	}
+	var gate protection.Gate
+	if status := gate.InstallDialerHook(); status != protection.Success {
+		t.Fatalf("install hook: %d", status)
+	}
+	publishTestNetwork(t, 1)
+	engine := vpntun.NewEngine(&gate)
+	store := &nodeStore{profiles: map[string]map[string]string{"alpha": {"Pick": "REJECT"}}}
+	if !engine.InstallNodePreferences(store) {
+		t.Fatal("new engine rejected node preferences")
+	}
+	entry, udp := mixedPortFixture(t)
+	_ = udp.Close()
+	raw := []byte(fmt.Sprintf("mixed-port: %d\nproxy-groups:\n - {name: Pick, type: select, proxies: [DIRECT, REJECT, PASS]}\nrules: ['MATCH,Pick']\n", entry.Port))
+	disabled := append(append([]byte(nil), raw...), []byte("profile: {store-selected: false}\n")...)
+	options := vpntun.ProxyOptions{Home: home, NetworkGeneration: 1, ConfigurationID: "alpha"}
+	if state := engine.StartProxy(1, disabled, options); state.State != "running" {
+		t.Fatalf("start with saving disabled: %+v", state)
+	}
+	defer engine.Stop(1)
+	query := vpntun.NodeRequest{RunIdentity: vpntun.RunIdentity{Generation: 1, ProfileRevision: 1, ConfigurationID: "alpha"}, Action: "query"}
+	dir := engine.Nodes(query)
+	if dir.Code != "" || dir.StoreSelected || dir.Persistence != "not-requested" || len(dir.Groups) != 1 || dir.Groups[0].Now != "DIRECT" {
+		t.Fatalf("disabled profile did not start with its default: %+v", dir)
+	}
+	selectRequest := query
+	selectRequest.Action, selectRequest.Group, selectRequest.Member, selectRequest.Revision = "select", "Pick", "PASS", dir.Groups[0].Revision
+	if reply := engine.Nodes(selectRequest); !reply.Selected || reply.StoreSelected || reply.Persistence != "session" || reply.Groups[0].Now != "PASS" {
+		t.Fatalf("disabled profile did not honor the session choice: %+v", reply)
+	}
+	if store.reads != 0 || store.writes != 0 || store.profiles["alpha"]["Pick"] != "REJECT" {
+		t.Fatalf("session selection altered disk preferences: %+v", store)
+	}
+	if state := engine.Stop(1); state.State != "stopped" {
+		t.Fatalf("stop: %+v", state)
+	}
+	if state := engine.StartProxy(2, raw, options); state.State != "running" {
+		t.Fatalf("restart with saving enabled by default: %+v", state)
+	}
+	defer engine.Stop(2)
+	query.Generation = 2
+	if dir := engine.Nodes(query); !dir.StoreSelected || len(dir.Groups) != 1 || dir.Groups[0].Now != "REJECT" || store.writes != 0 {
+		t.Fatalf("prior preference did not resume: %+v", dir)
 	}
 }

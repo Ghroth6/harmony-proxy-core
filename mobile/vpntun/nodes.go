@@ -84,6 +84,7 @@ type runNodes struct {
 	configurationID string
 	outletRules     []outletRule
 	config          *config.Config
+	storeSelected   bool
 	mu              sync.Mutex
 	pending         map[string]string
 	restoration     string
@@ -102,7 +103,7 @@ func (e *Engine) InstallNodePreferences(store NodePreferenceStore) bool {
 func (e *Engine) restoreNodePreferences() map[string]string {
 	graph := e.nodeGraph
 	graph.restoration = "not-requested"
-	if e.nodeStore == nil || graph.configurationID == "" {
+	if !graph.storeSelected {
 		return nil
 	}
 	saved, err := e.nodeStore.Read(e.home, graph.configurationID)
@@ -253,7 +254,7 @@ func (e *Engine) Nodes(request NodeRequest) NodeReply {
 		out.Code = "NODES_RUN_CHANGED"
 		return out
 	}
-	out.StoreSelected = e.nodeStore != nil
+	out.StoreSelected = graph.storeSelected
 	out.Persistence = graph.persistence()
 	switch request.Action {
 	case "query":
@@ -322,7 +323,7 @@ func (e *Engine) selectNode(graph *runNodes, request NodeRequest, out *NodeReply
 		}
 	}
 	out.Persistence = "session"
-	if e.nodeStore != nil {
+	if graph.storeSelected {
 		out.Persistence = "failed"
 		saved, err := e.nodeStore.Read(e.home, graph.configurationID)
 		if err == nil {

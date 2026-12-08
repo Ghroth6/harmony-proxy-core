@@ -18,7 +18,10 @@ import (
 func TestPreviewSavedNodesReadsOnlySameProfileCopies(t *testing.T) {
 	input := []byte(`proxies: [{name: Local, type: http, server: private.example, port: 8080}]
 proxy-groups:
-  - {name: Pick, type: select, proxies: [Local, DIRECT], use: [Cached, Missing]}
+  - {name: Pick, type: select, proxies: [Local, DIRECT, Unknown, Auto, From cache], use: [Cached, Missing]}
+  - {name: Auto, type: url-test, proxies: [DIRECT]}
+  - {name: All providers, type: select, include-all-providers: true}
+  - {name: All, type: select, include-all: true}
 proxy-providers:
   Cached: {type: http, url: 'https://127.0.0.1:1/current'}
   Missing: {type: http, url: 'https://127.0.0.1:1/missing'}
@@ -46,10 +49,19 @@ proxy-providers:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(view.Nodes, []string{"Local"}) || !reflect.DeepEqual(view.Groups, []profile.SavedGroup{{
-		Name: "Pick", Type: "select", Members: []string{"Local", "DIRECT"}, Providers: []string{"Cached", "Missing"},
-	}}) {
+	sources := []string{"Cached", "Escape", "File", "Inline", "Missing"}
+	if !view.StoreSelected || !reflect.DeepEqual(view.Nodes, []string{"Local"}) || !reflect.DeepEqual(view.Groups, []profile.SavedGroup{
+		{Name: "Pick", Type: "select", Members: []string{"Local", "DIRECT", "Unknown", "Auto", "From cache"},
+			SelectableMembers: []string{"Local", "DIRECT", "Auto"}, Providers: []string{"Cached", "Missing"}},
+		{Name: "Auto", Type: "url-test", Members: []string{"DIRECT"}, SelectableMembers: []string{}, Providers: []string{}},
+		{Name: "All providers", Type: "select", Members: []string{}, SelectableMembers: []string{}, Providers: sources},
+		{Name: "All", Type: "select", Members: []string{}, SelectableMembers: []string{}, Providers: sources},
+	}) {
 		t.Fatalf("unexpected declarations: %+v", view)
+	}
+	disabled, err := profile.PreviewSavedNodes(append(input, []byte("profile: {store-selected: false}\n")...), scope)
+	if err != nil || disabled.StoreSelected || len(disabled.Groups) != 4 || len(disabled.Groups[0].SelectableMembers) != 0 {
+		t.Fatalf("disabled profile preview: %+v, %v", disabled, err)
 	}
 	want := []profile.SavedProvider{
 		{Name: "Cached", State: "available", Nodes: []string{"From cache"}},

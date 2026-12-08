@@ -15,16 +15,18 @@ import (
 )
 
 type SavedNodes struct {
-	Nodes     []string        `json:"nodes"`
-	Groups    []SavedGroup    `json:"groups"`
-	Providers []SavedProvider `json:"providers"`
+	StoreSelected bool            `json:"storeSelected"`
+	Nodes         []string        `json:"nodes"`
+	Groups        []SavedGroup    `json:"groups"`
+	Providers     []SavedProvider `json:"providers"`
 }
 
 type SavedGroup struct {
-	Name      string   `json:"name"`
-	Type      string   `json:"type"`
-	Members   []string `json:"members"`
-	Providers []string `json:"providers"`
+	Name              string   `json:"name"`
+	Type              string   `json:"type"`
+	Members           []string `json:"members"`
+	SelectableMembers []string `json:"selectableMembers"`
+	Providers         []string `json:"providers"`
 }
 
 type SavedProvider struct {
@@ -44,8 +46,15 @@ func PreviewSavedNodes(input []byte, scope MaterialScope) (SavedNodes, error) {
 	if err != nil {
 		return SavedNodes{}, err
 	}
-	view := SavedNodes{Nodes: savedProxyNames(raw.Proxy), Groups: make([]SavedGroup, 0, len(raw.ProxyGroup)),
-		Providers: make([]SavedProvider, 0, len(raw.ProxyProvider))}
+	view := SavedNodes{StoreSelected: raw.Profile.StoreSelected, Nodes: savedProxyNames(raw.Proxy),
+		Groups: make([]SavedGroup, 0, len(raw.ProxyGroup)), Providers: make([]SavedProvider, 0, len(raw.ProxyProvider))}
+	known := map[string]bool{"DIRECT": true, "REJECT": true, "REJECT-DROP": true, "COMPATIBLE": true, "PASS": true, "PASS-RULE": true}
+	for _, name := range view.Nodes {
+		known[name] = true
+	}
+	for _, group := range raw.ProxyGroup {
+		known[textField(group, "name")] = true
+	}
 	names := make([]string, 0, len(raw.ProxyProvider))
 	for name := range raw.ProxyProvider {
 		names = append(names, name)
@@ -61,8 +70,18 @@ func PreviewSavedNodes(input []byte, scope MaterialScope) (SavedNodes, error) {
 		if fields["include-all"] == true || fields["include-all-providers"] == true {
 			sources = names
 		}
-		view.Groups = append(view.Groups, SavedGroup{Name: name, Type: textField(group, "type"),
-			Members: savedStrings(fields["proxies"]), Providers: sources})
+		groupType := textField(group, "type")
+		members := savedStrings(fields["proxies"])
+		selectable := []string{}
+		if view.StoreSelected && groupType == "select" {
+			for _, member := range members {
+				if member != name && known[member] {
+					selectable = append(selectable, member)
+				}
+			}
+		}
+		view.Groups = append(view.Groups, SavedGroup{Name: name, Type: groupType,
+			Members: members, SelectableMembers: selectable, Providers: sources})
 	}
 	for _, name := range names {
 		decl := raw.ProxyProvider[name]

@@ -89,10 +89,11 @@ func (e *Engine) applyRunProfile(plan *runProfilePlan, revision uint64, attempt 
 	}
 	// Mihomo stores manual selections by group name. The app also keys them
 	// by configuration and checks the live membership revision before writes.
+	storeSelected := parsed.Profile.StoreSelected && e.nodeStore != nil && plan.configurationID != ""
 	parsed.Profile.StoreSelected = false
 	e.installRuleResources(attempt.generation, plan.rules, parsed)
 	e.installProxyResources(attempt.generation, plan.proxies, parsed)
-	e.nodeGraph = &runNodes{configurationID: plan.configurationID, config: parsed}
+	e.nodeGraph = &runNodes{configurationID: plan.configurationID, config: parsed, storeSelected: storeSelected}
 	e.applied = true
 	if err := executor.ApplyConfigSuspended(parsed, true); err != nil {
 		e.closeErr = errors.Join(e.closeErr, err)
