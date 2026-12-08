@@ -75,6 +75,29 @@ proxy-providers:
 	}
 }
 
+func TestPreviewSavedExternalSourceDeclarations(t *testing.T) {
+	scope := profile.MaterialScope{RuntimeHome: t.TempDir(), ConfigurationID: "chosen"}
+	input := []byte(`rules: ['malformed rule']
+rule-providers:
+  File: {type: file, path: ./missing-rule-file.yaml, behavior: domain}
+  Remote: {type: http, url: 'https://127.0.0.1:1/rules', behavior: classical}
+  Inline: {type: inline, behavior: classical, payload: ['not a valid rule']}
+`)
+	view, err := profile.PreviewSavedNodes(input, scope)
+	if err != nil || !reflect.DeepEqual(view.RuleProviders, []string{"File", "Inline", "Remote"}) || len(view.Providers) != 0 {
+		t.Fatalf("rule-only declarations: %+v, %v", view, err)
+	}
+	view, err = profile.PreviewSavedNodes(append(input, []byte("proxy-providers: {Node: {type: http, url: 'https://127.0.0.1:1/nodes'}}\n")...), scope)
+	if err != nil || len(view.RuleProviders) != 3 ||
+		!reflect.DeepEqual(view.Providers, []profile.SavedProvider{{Name: "Node", State: "missing", Nodes: []string{}}}) {
+		t.Fatalf("declarations in both namespaces: %+v, %v", view, err)
+	}
+	view, err = profile.PreviewSavedNodes([]byte("proxies: []\n"), scope)
+	if err != nil || view.RuleProviders == nil || len(view.RuleProviders) != 0 || len(view.Providers) != 0 {
+		t.Fatalf("empty declarations: %+v, %v", view, err)
+	}
+}
+
 func writePreviewFile(t *testing.T, path string, body []byte) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

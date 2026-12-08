@@ -19,6 +19,7 @@ type SavedNodes struct {
 	Nodes         []string        `json:"nodes"`
 	Groups        []SavedGroup    `json:"groups"`
 	Providers     []SavedProvider `json:"providers"`
+	RuleProviders []string        `json:"ruleProviders"`
 }
 
 type SavedGroup struct {
@@ -35,8 +36,9 @@ type SavedProvider struct {
 	Nodes []string `json:"nodes"`
 }
 
-// PreviewSavedNodes describes local declarations and provider source copies.
-// It does not construct adapters, apply runtime group filters or start providers.
+// PreviewSavedNodes describes local declarations and proxy provider source copies.
+// Rule providers contribute declaration names only. Preview never opens their
+// resources, constructs adapters, or starts providers.
 func PreviewSavedNodes(input []byte, scope MaterialScope) (SavedNodes, error) {
 	if !filepath.IsAbs(scope.RuntimeHome) || scope.ConfigurationID == "" || len(scope.ConfigurationID) > 256 ||
 		strings.ContainsFunc(scope.ConfigurationID, unicode.IsControl) {
@@ -48,6 +50,13 @@ func PreviewSavedNodes(input []byte, scope MaterialScope) (SavedNodes, error) {
 	}
 	view := SavedNodes{StoreSelected: raw.Profile.StoreSelected, Nodes: savedProxyNames(raw.Proxy),
 		Groups: make([]SavedGroup, 0, len(raw.ProxyGroup)), Providers: make([]SavedProvider, 0, len(raw.ProxyProvider))}
+	view.RuleProviders = make([]string, 0, len(raw.RuleProvider))
+	for name := range raw.RuleProvider {
+		if name != "" {
+			view.RuleProviders = append(view.RuleProviders, name)
+		}
+	}
+	sort.Strings(view.RuleProviders)
 	known := map[string]bool{"DIRECT": true, "REJECT": true, "REJECT-DROP": true, "COMPATIBLE": true, "PASS": true, "PASS-RULE": true}
 	for _, name := range view.Nodes {
 		known[name] = true
