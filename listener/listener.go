@@ -77,6 +77,8 @@ type Ports struct {
 }
 
 func GetTunConf() LC.Tun {
+	tunMux.Lock()
+	defer tunMux.Unlock()
 	if tunLister == nil {
 		return LastTunConf
 	}
@@ -84,6 +86,8 @@ func GetTunConf() LC.Tun {
 }
 
 func GetTuicConf() LC.TuicServer {
+	tuicMux.Lock()
+	defer tuicMux.Unlock()
 	if tuicListener == nil {
 		return LC.TuicServer{Enable: false}
 	}
@@ -286,7 +290,7 @@ func ReCreateShadowSocks(shadowSocksConfig string, tunnel C.Tunnel) {
 		return
 	}
 
-	listener, err := sing_shadowsocks.New(ssConfig, inbound.NewListenConfig(), tunnel)
+	listener, err := sing_shadowsocks.New(ssConfig, inbound.ForTunnel(inbound.NewListenConfig(), tunnel), tunnel)
 	if err != nil {
 		return
 	}
@@ -338,7 +342,7 @@ func ReCreateVmess(vmessConfig string, tunnel C.Tunnel) {
 		return
 	}
 
-	listener, err := sing_vmess.New(vsConfig, inbound.NewListenConfig(), tunnel)
+	listener, err := sing_vmess.New(vsConfig, inbound.ForTunnel(inbound.NewListenConfig(), tunnel), tunnel)
 	if err != nil {
 		return
 	}
@@ -383,7 +387,7 @@ func ReCreateTuic(config LC.TuicServer, tunnel C.Tunnel) {
 		return
 	}
 
-	listener, err := tuic.New(config, inbound.NewListenConfig(), tunnel)
+	listener, err := tuic.New(config, inbound.ForTunnel(inbound.NewListenConfig(), tunnel), tunnel)
 	if err != nil {
 		return
 	}
@@ -604,7 +608,7 @@ func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
 		}
 	}
 
-	lc := inbound.NewListenConfig()
+	lc := inbound.ForTunnel(inbound.NewListenConfig(), tunnel)
 	for _, elm := range needCreate {
 		key := fmt.Sprintf("%s/%s/%s", elm.addr, elm.target, elm.proxy)
 		if elm.network == "tcp" {
@@ -695,11 +699,13 @@ func patchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C
 }
 
 func listenWithBoundSockets(entry C.InboundListener, tunnel C.Tunnel) (error, error) {
-	capture, ok := entry.(interface{ TrackBindings() func() []io.Closer })
+	capture, ok := entry.(interface {
+		TrackBindings(C.Tunnel) func() []io.Closer
+	})
 	if !ok {
 		return errors.New("cannot observe listener bindings"), nil
 	}
-	finish := capture.TrackBindings()
+	finish := capture.TrackBindings(tunnel)
 	bindErr := entry.Listen(tunnel)
 	sockets := finish()
 	if bindErr == nil && len(sockets) > 0 {
@@ -738,51 +744,44 @@ func InboundListenersReady(expected map[string]C.InboundListener) bool {
 	return true
 }
 
-// GetPorts return the ports of proxy servers
-func GetPorts() *Ports {
-	ports := &Ports{}
-
-	if httpListener != nil {
-		_, portStr, _ := net.SplitHostPort(httpListener.Address())
-		port, _ := strconv.Atoi(portStr)
-		ports.Port = port
-	}
-
-	if socksListener != nil {
-		_, portStr, _ := net.SplitHostPort(socksListener.Address())
-		port, _ := strconv.Atoi(portStr)
-		ports.SocksPort = port
-	}
-
-	if redirListener != nil {
-		_, portStr, _ := net.SplitHostPort(redirListener.Address())
-		port, _ := strconv.Atoi(portStr)
-		ports.RedirPort = port
-	}
-
-	if tproxyListener != nil {
-		_, portStr, _ := net.SplitHostPort(tproxyListener.Address())
-		port, _ := strconv.Atoi(portStr)
-		ports.TProxyPort = port
-	}
-
-	if mixedListener != nil {
-		_, portStr, _ := net.SplitHostPort(mixedListener.Address())
-		port, _ := strconv.Atoi(portStr)
-		ports.MixedPort = port
-	}
-
-	if shadowSocksListener != nil {
-		ports.ShadowSocksConfig = shadowSocksListener.Config()
-	}
-
-	if vmessListener != nil {
-		ports.VmessConfig = vmessListener.Config()
-	}
-
-	return ports
+func lookupListener[T any](mu *sync.Mutex, slot *T) T {
+	mu.Lock()
+	defer mu.Unlock()
+	return *slot
 }
 
+func boundPort[T interface {
+	Address() string
+	comparable
+}](mu *sync.Mutex, slot *T) int {
+	l := lookupListener(mu, slot)
+	var zero T
+	if l == zero {
+		return 0
+	}
+	_, port, _ := net.SplitHostPort(l.Address())
+	n, _ := strconv.Atoi(port)
+	return n
+}
+
+// GetPorts returns the current bound addresses. Each listener publishes a
+// fixed address/configuration that stays readable after its socket closes.
+func GetPorts() *Ports {
+	ports := &Ports{
+		Port:       boundPort(&httpMux, &httpListener),
+		SocksPort:  boundPort(&socksMux, &socksListener),
+		RedirPort:  boundPort(&redirMux, &redirListener),
+		TProxyPort: boundPort(&tproxyMux, &tproxyListener),
+		MixedPort:  boundPort(&mixedMux, &mixedListener),
+	}
+	if ss := lookupListener(&ssMux, &shadowSocksListener); ss != nil {
+		ports.ShadowSocksConfig = ss.Config()
+	}
+	if vmess := lookupListener(&vmessMux, &vmessListener); vmess != nil {
+		ports.VmessConfig = vmess.Config()
+	}
+	return ports
+}
 func portIsZero(addr string) bool {
 	_, port, err := net.SplitHostPort(addr)
 	if port == "0" || port == "" || err != nil {
@@ -810,5 +809,7 @@ func closeTunListener() {
 }
 
 func Cleanup() {
+	tunMux.Lock()
+	defer tunMux.Unlock()
 	closeTunListener()
 }

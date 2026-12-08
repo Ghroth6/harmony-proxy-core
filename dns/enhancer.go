@@ -148,14 +148,16 @@ func (h *ResolverEnhancer) PatchFrom(o *ResolverEnhancer) {
 	}
 }
 
-func (h *ResolverEnhancer) StoreFakePoolState() {
+func (h *ResolverEnhancer) StoreFakePoolState() error {
+	var err error
 	if h.fakeIPPool != nil {
-		h.fakeIPPool.StoreState()
+		err = h.fakeIPPool.StoreState()
 	}
 
 	if h.fakeIPPool6 != nil {
-		h.fakeIPPool6.StoreState()
+		err = errors.Join(err, h.fakeIPPool6.StoreState())
 	}
+	return err
 }
 
 type EnhancerConfig struct {

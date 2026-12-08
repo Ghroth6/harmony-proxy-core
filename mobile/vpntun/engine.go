@@ -9,19 +9,17 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
-	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/dns"
-	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
 	"github.com/metacubex/mihomo/listener"
 	"github.com/metacubex/mihomo/mobile/network"
 	"github.com/metacubex/mihomo/mobile/profile"
 	"github.com/metacubex/mihomo/mobile/protection"
 	"github.com/metacubex/mihomo/tunnel"
-	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
 type Snapshot struct {
@@ -43,19 +41,32 @@ const (
 )
 
 type startup struct {
-	generation uint64
-	state      atomic.Uint32
+	generation    uint64
+	state         atomic.Uint32
+	flow          *tunnel.Run
+	applied       atomic.Bool
+	released      atomic.Bool
+	transport     atomic.Pointer[Transport]
+	controller    atomic.Pointer[route.MobileController]
+	interruptOnce sync.Once
+	interrupted   chan struct{}
+	interruptErr  error
+	prepareOnce   sync.Once
+	prepared      chan struct{}
 }
 
 // Engine serializes ownership of the process-wide Mihomo configuration.
 // Use one Engine per library process.
 type Engine struct {
-	mu              sync.Mutex
+	mu              engineMutex
 	protected       *protection.Gate
 	home            string
 	last            Snapshot
+	flowRun         *tunnel.Run
+	cleanup         *runCleanup
 	transport       *Transport
 	applied         bool
+	stopTimeout     time.Duration
 	closeErr        error
 	requests        subscriptionRequests
 	networkLease    *network.Lease
@@ -74,8 +85,30 @@ type Engine struct {
 	startup atomic.Pointer[startup]
 }
 
+// A timed stop must also bound admission behind a concurrent configuration operation.
+type engineMutex chan struct{}
+
+func (m engineMutex) Lock()   { m <- struct{}{} }
+func (m engineMutex) Unlock() { <-m }
+func (m engineMutex) TryLock() bool {
+	select {
+	case m <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+func (m engineMutex) lockBefore(timer *time.Timer) bool {
+	select {
+	case m <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func NewEngine(gate *protection.Gate) *Engine {
-	return &Engine{protected: gate}
+	return &Engine{mu: make(engineMutex, 1), protected: gate, stopTimeout: 3 * time.Second}
 }
 
 // Start consumes the device. The configuration bytes are the effective input
@@ -94,7 +127,14 @@ func (e *Engine) StartProxy(generation uint64, input []byte, options ProxyOption
 }
 
 func (e *Engine) start(generation uint64, device PacketDevice, input []byte, options Options) Snapshot {
-	e.mu.Lock()
+	attempt := e.startup.Load()
+	if attempt != nil && generation > attempt.generation && attempt.state.Load() == startCancelled && !attempt.released.Load() {
+		if !e.mu.TryLock() {
+			return rejectDevice(generation, device, "VPN_RUN_BUSY")
+		}
+	} else {
+		e.mu.Lock()
+	}
 	defer e.mu.Unlock()
 	if generation != 0 && generation == e.last.Generation {
 		if result := rejectDevice(generation, device, ""); result.State == "cleanup-failed" {
@@ -113,10 +153,12 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	if e.last.State == "running" || e.last.State == "cleanup-failed" {
 		return rejectDevice(generation, device, "VPN_RUN_BUSY")
 	}
+	e.cleanup = nil
+	e.flowRun = tunnel.NewRun()
 	e.last = Snapshot{Generation: generation, State: "stopped"}
 	e.profileRevision = 0
 	e.sessionMode = nil
-	attempt := &startup{generation: generation}
+	attempt = &startup{generation: generation, flow: e.flowRun, interrupted: make(chan struct{}), prepared: make(chan struct{})}
 	e.startup.Store(attempt)
 	vpn := device != nil
 	if !profile.EnterRuntime() {
@@ -172,7 +214,7 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 	}
 	if vpn {
 		var err error
-		e.transport, err = Open(context.Background(), device, options, tunnel.Tunnel)
+		e.transport, err = Open(context.Background(), device, options, e.flowRun)
 		if err != nil {
 			var failure *openFailure
 			if errors.As(err, &failure) {
@@ -180,6 +222,7 @@ func (e *Engine) start(generation uint64, device PacketDevice, input []byte, opt
 			}
 			return e.stopLocked("VPN_TUN_START_FAILED")
 		}
+		attempt.transport.Store(e.transport)
 		if e.transport.Err() != nil {
 			return e.stopLocked("VPN_TUN_IO_FAILED")
 		}
@@ -230,11 +273,12 @@ func (e *Engine) failStart(device PacketDevice, code string) Snapshot {
 }
 
 func (e *Engine) Stop(generation uint64) Snapshot {
-	if attempt := e.startup.Load(); attempt != nil && attempt.generation == generation &&
-		attempt.state.Swap(startCancelled) == startPending {
-		// Close fresh physical socket admission while startup or reload unwinds.
-		_ = e.protected.Unregister(generation)
+	attempt := e.startup.Load()
+	if generation == 0 || attempt == nil || generation != attempt.generation {
+		return Snapshot{Generation: generation, State: "absent", Code: "VPN_GENERATION_UNKNOWN"}
 	}
+	deadline := time.Now().Add(e.stopTimeout)
+	attempt.interrupt(e)
 	if resources := e.ruleResources.Load(); resources != nil && resources.generation == generation {
 		resources.cancel()
 	}
@@ -244,78 +288,58 @@ func (e *Engine) Stop(generation uint64) Snapshot {
 	if resource := e.proxyResources.Load(); resource != nil && resource.generation == generation {
 		resource.cancel()
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if generation == 0 || generation != e.last.Generation {
+	attempt.prepareOnce.Do(func() {
+		go func() {
+			e.mu.Lock()
+			if e.startup.Load() == attempt && e.cleanup == nil {
+				e.beginStopLocked()
+			}
+			e.mu.Unlock()
+			close(attempt.prepared)
+		}()
+	})
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-attempt.prepared:
+	case <-timer.C:
+		return pendingStop(generation)
+	}
+	if !e.mu.lockBefore(timer) {
+		return pendingStop(generation)
+	}
+	if e.startup.Load() != attempt {
+		e.mu.Unlock()
 		return Snapshot{Generation: generation, State: "absent", Code: "VPN_GENERATION_UNKNOWN"}
 	}
-	return e.stopLocked("")
-}
-
-func (e *Engine) stopLocked(code string) Snapshot {
-	e.sessionMode = nil
-	e.nodeGraph.retire()
-	e.nodeGraph = nil
-	if attempt := e.startup.Load(); attempt != nil {
-		attempt.state.Store(startCancelled)
+	job := e.cleanupJobLocked()
+	e.mu.Unlock()
+	select {
+	case <-job.done:
+	case <-timer.C:
+		return pendingStop(generation)
 	}
-	if e.applied {
-		tunnel.OnSuspend()
+	if !e.mu.lockBefore(timer) {
+		return pendingStop(generation)
 	}
-	e.closeController()
-	e.closeErr = errors.Join(e.closeErr, e.releaseRuleResources())
-	e.closeErr = errors.Join(e.closeErr, e.releaseGeoResources())
-	e.cancelProxyResources()
-	e.requests.stop()
-	e.health.stop()
-	protectionResult := e.protected.Unregister(e.last.Generation)
-	if e.transport != nil {
-		e.closeErr = errors.Join(e.closeErr, e.transport.Close())
-		e.transport = nil
-	}
-	if e.applied {
-		statistic.DefaultManager.Range(func(conn statistic.Tracker) bool {
-			e.closeErr = errors.Join(e.closeErr, conn.Close())
-			return true
-		})
-		mapper := resolver.DefaultHostMapper
-		defaults, err := config.Parse(nil)
-		if err == nil {
-			defaults.Profile.StoreSelected = false
-			err = executor.ApplyConfigSuspended(defaults, true)
-			if !bindingsReady(defaults) {
-				err = errors.Join(err, errors.New("VPN reset did not release listeners"))
-			}
-		}
-		if mapper != nil {
-			mapper.StoreFakePoolState()
-		}
-		e.closeErr = errors.Join(e.closeErr, err)
-		e.applied = false
-	}
-	if protectionResult == protection.Busy {
-		protectionResult = e.protected.Unregister(e.last.Generation)
-	}
-	e.last.State, e.last.Code = "stopped", code
-	if e.closeErr != nil {
-		e.last.State, e.last.Code = "cleanup-failed", "VPN_RELEASE_FAILED"
-	} else if protectionResult != protection.Success && protectionResult != protection.Inactive {
-		e.last.State, e.last.Code = "cleanup-failed", "VPN_PROTECTION_RELEASE_PENDING"
-	}
-	if e.last.State == "stopped" && e.networkLease != nil {
-		e.networkLease.Release()
-		e.networkLease = nil
-	}
-	return e.last
+	defer e.mu.Unlock()
+	return e.confirmCleanupLocked(job, generation, "")
 }
 
 func (e *Engine) Query(generation uint64) Snapshot {
-	e.mu.Lock()
+	attempt := e.startup.Load()
+	if attempt != nil && attempt.generation == generation && attempt.state.Load() == startCancelled {
+		if !e.mu.TryLock() {
+			return pendingStop(generation)
+		}
+	} else {
+		e.mu.Lock()
+	}
 	defer e.mu.Unlock()
 	if generation == 0 || generation != e.last.Generation {
 		return Snapshot{Generation: generation, State: "absent", Code: "VPN_GENERATION_UNKNOWN"}
 	}
-	if e.transport != nil && e.transport.Err() != nil {
+	if e.last.State == "running" && e.transport != nil && e.transport.Err() != nil {
 		return Snapshot{Generation: generation, State: "failed", Code: "VPN_TUN_IO_FAILED"}
 	}
 	return e.last

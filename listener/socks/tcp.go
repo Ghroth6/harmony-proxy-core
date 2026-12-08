@@ -49,7 +49,7 @@ func defaultConfig(addr string) LC.AuthServer {
 }
 
 func New(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
-	return NewWithConfig(defaultConfig(addr), inbound.NewListenConfig(), tunnel, additions...)
+	return NewWithConfig(defaultConfig(addr), inbound.ForTunnel(inbound.NewListenConfig(), tunnel), tunnel, additions...)
 }
 
 func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {

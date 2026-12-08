@@ -40,7 +40,7 @@ const (
 var (
 	status        = atomic.NewInt32Enum(Suspend)
 	udpInit       sync.Once
-	udpQueues     []chan C.PacketAdapter
+	udpQueues     []chan queuedPacket
 	natTable      = nat.New()
 	rules         []C.Rule
 	listeners     = make(map[string]C.InboundListener)
@@ -70,7 +70,7 @@ var (
 	ruleUpdateCallback = utils.NewCallback[P.RuleProvider]()
 )
 
-type tunnel struct{}
+type tunnel struct{ run *Run }
 
 var Tunnel = tunnel{}
 var _ C.Tunnel = Tunnel
@@ -79,7 +79,7 @@ var _ proxydialer.Tunnel = Tunnel
 
 func (t tunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
 	connCtx := icontext.NewConnContext(conn, metadata)
-	handleTCPConn(connCtx)
+	handleTCPConn(t.run, connCtx)
 }
 
 func initUDP() {
@@ -88,15 +88,24 @@ func initUDP() {
 		numUDPWorkers = num
 	}
 
-	udpQueues = make([]chan C.PacketAdapter, numUDPWorkers)
+	udpQueues = make([]chan queuedPacket, numUDPWorkers)
 	for i := 0; i < numUDPWorkers; i++ {
-		queue := make(chan C.PacketAdapter, queueCapacity)
+		queue := make(chan queuedPacket, queueCapacity)
 		udpQueues[i] = queue
 		go processUDP(queue)
 	}
 }
 
+type queuedPacket struct {
+	packet C.PacketAdapter
+	run    *Run
+}
+
 func (t tunnel) HandleUDPPacket(packet C.UDPPacket, metadata *C.Metadata) {
+	if !t.run.enter() {
+		packet.Drop()
+		return
+	}
 	udpInit.Do(initUDP)
 
 	packetAdapter := C.NewPacketAdapter(packet, metadata)
@@ -106,8 +115,9 @@ func (t tunnel) HandleUDPPacket(packet C.UDPPacket, metadata *C.Metadata) {
 	queueNo := uint(hash) % uint(len(udpQueues))
 
 	select {
-	case udpQueues[queueNo] <- packetAdapter:
+	case udpQueues[queueNo] <- queuedPacket{packetAdapter, t.run}:
 	default:
+		t.run.leave()
 		packet.Drop()
 	}
 }
@@ -167,7 +177,7 @@ func TCPIn() chan<- C.ConnContext {
 		tcpQueue = make(chan C.ConnContext, queueCapacity)
 		go func() {
 			for connCtx := range tcpQueue {
-				go handleTCPConn(connCtx)
+				go handleTCPConn(nil, connCtx)
 			}
 		}()
 	})
@@ -320,7 +330,7 @@ func preHandleMetadata(metadata *C.Metadata) error {
 	return nil
 }
 
-func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
+func resolveMetadata(parent context.Context, metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
 	if metadata.SpecialProxy != "" {
 		var exist bool
 		proxy, exist = proxies[metadata.SpecialProxy]
@@ -342,7 +352,7 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 	helper := C.RuleMatchHelper{
 		ResolveIP: func() {
 			if !resolved && metadata.Host != "" && !metadata.Resolved() {
-				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+				ctx, cancel := context.WithTimeout(parent, resolver.DefaultDNSTimeout)
 				defer cancel()
 				ip, err := resolver.ResolveIP(ctx, metadata.Host)
 				if err != nil {
@@ -411,19 +421,25 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 		proxy = proxies["GLOBAL"]
 	// Rule
 	default:
-		proxy, rule, err = match(metadata, helper)
+		proxy, rule, err = match(parent, metadata, helper)
 	}
 	return
 }
 
 // processUDP starts a loop to handle udp packet
-func processUDP(queue chan C.PacketAdapter) {
+func processUDP(queue chan queuedPacket) {
 	for conn := range queue {
-		handleUDPConn(conn)
+		handleUDPConn(conn.run, conn.packet)
+		conn.run.leave()
 	}
 }
 
-func handleUDPConn(packet C.PacketAdapter) {
+func handleUDPConn(run *Run, packet C.PacketAdapter) {
+	ctxRun := run.context()
+	if ctxRun.Err() != nil {
+		packet.Drop()
+		return
+	}
 	if !isHandle(packet.Metadata().Type) {
 		packet.Drop()
 		return
@@ -445,7 +461,7 @@ func handleUDPConn(packet C.PacketAdapter) {
 
 	key := packet.Key()
 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
-		sender := newPacketSender()
+		sender := newPacketSender(ctxRun)
 		if sniffingEnable && snifferDispatcher.Enable() {
 			return snifferDispatcher.UDPSniff(packet, sender)
 		}
@@ -463,14 +479,14 @@ func handleUDPConn(packet C.PacketAdapter) {
 
 			_ = preHandleMetadata(metadata) // error was pre-checked
 
-			proxy, rule, err := resolveMetadata(metadata)
+			proxy, rule, err := resolveMetadata(ctxRun, metadata)
 			if err != nil {
 				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
 				return nil, nil, err
 			}
 
 			dialMetadata := metadata.Pure()
-			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
+			ctx, cancel := context.WithTimeout(ctxRun, C.DefaultUDPTimeout)
 			defer cancel()
 			rawPc, err := retry(ctx, func(ctx context.Context) (C.PacketConn, error) {
 				return proxy.ListenPacketContext(ctx, dialMetadata)
@@ -488,11 +504,22 @@ func handleUDPConn(packet C.PacketAdapter) {
 			oAddrPort := dialMetadata.AddrPort()
 			writeBackProxy := nat.NewWriteBackProxy(packet)
 
-			go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort)
+			if run != nil {
+				run.work.Add(1)
+			}
+			go func() {
+				defer run.leave()
+				defer run.interruptOnStop(pc)()
+				handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort)
+			}()
 			return pc, writeBackProxy, nil
 		}
 
+		if run != nil {
+			run.work.Add(1)
+		}
 		go func() {
+			defer run.leave()
 			pc, proxy, err := dial()
 			if err != nil {
 				sender.Close()
@@ -505,7 +532,14 @@ func handleUDPConn(packet C.PacketAdapter) {
 	sender.Send(packet) // nonblocking
 }
 
-func handleTCPConn(connCtx C.ConnContext) {
+func handleTCPConn(run *Run, connCtx C.ConnContext) {
+	if !run.enter() {
+		_ = connCtx.Conn().Close()
+		return
+	}
+	defer run.leave()
+	ctxRun := run.context()
+	defer run.interruptOnStop(connCtx.Conn())()
 	if !isHandle(connCtx.Metadata().Type) {
 		_ = connCtx.Conn().Close()
 		return
@@ -557,7 +591,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 		}()
 	}
 
-	proxy, rule, err := resolveMetadata(metadata)
+	proxy, rule, err := resolveMetadata(ctxRun, metadata)
 	if err != nil {
 		log.Warnln("[Metadata] parse failed: %s", err.Error())
 		return
@@ -586,7 +620,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 			break
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	ctx, cancel := context.WithTimeout(ctxRun, dialTimeout)
 	defer cancel()
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
@@ -595,6 +629,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 		}
 
 		if N.NeedHandshake(remoteConn) {
+			defer run.interruptOnStop(remoteConn)()
 			defer func() {
 				if err != nil {
 					_ = remoteConn.Close()
@@ -625,6 +660,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 	if err != nil {
 		return
 	}
+	defer run.interruptOnStop(remoteConn)()
 	logMetadata(metadata, rule, remoteConn)
 
 	remoteConn = statistic.NewTCPTracker(remoteConn, statistic.DefaultManager, metadata, rule, int64(peekLen), 0, true)
@@ -666,7 +702,7 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
 	}
 }
 
-func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, error) {
+func match(parent context.Context, metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, error) {
 	configMux.RLock()
 	defer configMux.RUnlock()
 
@@ -710,7 +746,7 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 				return rematchProxy, rematchRule, nil
 			}
 			rematchChain = append(rematchChain, rematchProxy.Name())
-			conn, err := rematchProxy.DialContext(context.Background(), metadata) // not a real connection, just for metadata update
+			conn, err := rematchProxy.DialContext(parent, metadata) // not a real connection, just for metadata update
 			if conn != nil {
 				_ = conn.Close()
 			}

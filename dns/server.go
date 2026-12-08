@@ -82,6 +82,44 @@ func ReCreateCheckedServer(addr string, lc C.InboundListenConfig, service resolv
 	return reCreateServer(addr, lc, service, true)
 }
 
+// CloseMobileServer releases both listeners immediately and joins all admitted
+// handlers. The caller owns the observation deadline and retains this cleanup
+// job if a handler takes longer.
+func CloseMobileServer() error {
+	serverMu.Lock()
+	old := server
+	server, address = nil, ""
+	serverMu.Unlock()
+	if old == nil {
+		return nil
+	}
+	old.cancel()
+	tcp := make(chan error, 1)
+	go func() { tcp <- old.tcpServer.closeMobile() }()
+	udp := old.udpServer.closeMobile()
+	return errors.Join(<-tcp, udp)
+}
+
+func (s *dnsSocket) closeMobile() error {
+	if s == nil {
+		return nil
+	}
+	// Shutdown alone can keep the UDP port until its last handler returns.
+	// Close the raw listener first, preserving errors that Shutdown discards.
+	var err error
+	if s.server.Listener != nil {
+		err = s.server.Listener.Close()
+	} else {
+		err = s.server.PacketConn.Close()
+	}
+	if errors.Is(err, net.ErrClosed) {
+		err = nil
+	}
+	// Shutdown also interrupts reads on accepted TCP connections. Its return
+	// confirms that the serving loop has joined handlers for this socket.
+	return errors.Join(err, s.close(context.Background()))
+}
+
 func reCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service, requireBoth bool) error {
 	serverMu.Lock()
 	defer serverMu.Unlock()
@@ -187,7 +225,7 @@ func startDNSSocket(server *D.Server) (*dnsSocket, error) {
 	server.NotifyStartedFunc = func() { close(ready) }
 	go func() {
 		err := server.ActivateAndServe()
-		if err != nil {
+		if err != nil && !errors.Is(err, net.ErrClosed) {
 			log.Errorln("DNS server error: %s", err.Error())
 		}
 		close(socket.done)

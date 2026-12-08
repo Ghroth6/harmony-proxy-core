@@ -13,7 +13,7 @@ type Enhancer interface {
 	FindHostByIP(netip.Addr) (string, bool)
 	FlushFakeIP() error
 	InsertHostByIP(netip.Addr, string)
-	StoreFakePoolState()
+	StoreFakePoolState() error
 }
 
 func FakeIPEnabled() bool {

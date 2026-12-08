@@ -25,6 +25,7 @@ func (e *Engine) bindController(cfg *config.Config, generation, revision uint64)
 	control, err := route.BindMobileController(cfg, e.home, withRun, e.selectControllerNode)
 	if err == nil {
 		e.controller = control
+		e.startup.Load().controller.Store(control)
 	}
 	return err
 }

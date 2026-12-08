@@ -7,10 +7,12 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/component/platformnetwork"
 	"github.com/metacubex/mihomo/component/resolver"
+	C "github.com/metacubex/mihomo/constant"
 
 	D "github.com/miekg/dns"
 )
@@ -110,10 +112,36 @@ func newSystemClient() *systemClient {
 	}
 }
 
-func init() {
-	r := NewResolver(Config{})
+// Each embedded run gets its own system resolver, cache and singleflight group.
+var systemRunResolver atomic.Pointer[Resolver]
+
+func (r *Resolver) activeResolver() *Resolver {
+	if r != nil && r.system {
+		if active := systemRunResolver.Load(); active != nil {
+			return active
+		}
+	}
+	return r
+}
+
+func SetSystemResolverRun(run C.RunWork) {
+	if run == nil {
+		systemRunResolver.Store(nil)
+		return
+	}
+	systemRunResolver.Store(newSystemResolver(run).Resolver)
+}
+
+func newSystemResolver(run C.RunWork) Resolvers {
+	r := NewResolver(Config{Run: run})
 	c := newSystemClient()
 	c.defaultNS = transform([]NameServer{{Addr: "114.114.114.114:53"}, {Addr: "8.8.8.8:53"}}, nil)
 	r.main = []dnsClient{c}
+	return r
+}
+
+func init() {
+	r := newSystemResolver(nil)
+	r.system = true
 	resolver.SystemResolver = r
 }

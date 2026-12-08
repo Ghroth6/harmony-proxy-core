@@ -26,8 +26,8 @@ type packetSender struct {
 
 // newPacketSender return a chan based C.PacketSender
 // It ensures that packets can be sent sequentially and without blocking
-func newPacketSender() C.PacketSender {
-	ctx, cancel := context.WithCancel(context.Background())
+func newPacketSender(parent context.Context) C.PacketSender {
+	ctx, cancel := context.WithCancel(parent)
 	ch := make(chan C.PacketAdapter, senderCapacity)
 	return &packetSender{
 		ctx:    ctx,

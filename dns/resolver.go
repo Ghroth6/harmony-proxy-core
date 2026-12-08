@@ -40,6 +40,8 @@ type result struct {
 }
 
 type Resolver struct {
+	run                   C.RunWork
+	system                bool
 	ipv6                  bool
 	ipv6Timeout           time.Duration
 	main                  []dnsClient
@@ -54,6 +56,7 @@ type Resolver struct {
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
+	r = r.activeResolver()
 	ch := make(chan []netip.Addr, 1)
 	go func() {
 		defer close(ch)
@@ -78,6 +81,7 @@ func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []
 }
 
 func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr, err error) {
+	r = r.activeResolver()
 	ch := make(chan []netip.Addr, 1)
 	go func() {
 		defer close(ch)
@@ -167,6 +171,17 @@ var errDNSNetworkChanged = errors.New("DNS network snapshot changed")
 
 // ExchangeContext a batch of dns request with context.Context, and it use cache
 func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+	r = r.activeResolver()
+	var runCtx context.Context
+	if r.run != nil {
+		var done func()
+		var admitted bool
+		runCtx, done, admitted = r.run.BeginWork()
+		if !admitted {
+			return nil, context.Canceled
+		}
+		defer done()
+	}
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
@@ -181,6 +196,9 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	defer func() {
 		if !epoch.current() {
 			msg, err = nil, errDNSNetworkChanged
+			return
+		}
+		if runCtx != nil && runCtx.Err() != nil {
 			return
 		}
 		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -220,6 +238,15 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, key strin
 			return &D.Msg{MsgHdr: D.MsgHdr{Opcode: retryMax}}, errDNSNetworkChanged
 		}
 		base := context.Background()
+		if r.run != nil {
+			var done func()
+			var admitted bool
+			base, done, admitted = r.run.BeginWork()
+			if !admitted {
+				return &D.Msg{MsgHdr: D.MsgHdr{Opcode: retryMax}}, context.Canceled
+			}
+			defer done()
+		}
 		if epoch.managed {
 			base = context.WithValue(base, networkEpochKey{}, epoch)
 		}
@@ -239,7 +266,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, key strin
 				return
 			}
 
-			if cache {
+			if cache && base.Err() == nil {
 				putMsgToCache(r.cache, q, key, result)
 			}
 		}()
@@ -413,7 +440,19 @@ func (r *Resolver) lookupIP(ctx context.Context, host string, dnsType uint16) (i
 
 func (r *Resolver) asyncExchange(ctx context.Context, client []dnsClient, msg *D.Msg) <-chan *result {
 	ch := make(chan *result, 1)
+	var done func()
+	if r.run != nil {
+		var admitted bool
+		_, done, admitted = r.run.BeginWork()
+		if !admitted {
+			ch <- &result{Error: context.Canceled}
+			return ch
+		}
+	}
 	go func() {
+		if done != nil {
+			defer done()
+		}
 		res, _, err := batchExchange(ctx, client, msg)
 		ch <- &result{Msg: res, Error: err}
 	}()
@@ -429,12 +468,14 @@ func (r *Resolver) Invalid() bool {
 }
 
 func (r *Resolver) ClearCache() {
+	r = r.activeResolver()
 	if r != nil && r.cache != nil {
 		r.cache.Clear()
 	}
 }
 
 func (r *Resolver) ResetConnection() {
+	r = r.activeResolver()
 	if r != nil {
 		for _, c := range r.main {
 			c.ResetConnection()
@@ -507,6 +548,7 @@ type Policy struct {
 }
 
 type Config struct {
+	Run                  C.RunWork
 	Main, Fallback       []NameServer
 	Default              []NameServer
 	ProxyServer          []NameServer
@@ -563,6 +605,7 @@ func NewResolverFromClient(client dnsClient) *Resolver {
 
 func NewResolver(config Config) (rs Resolvers) {
 	defaultResolver := &Resolver{
+		run:         config.Run,
 		main:        transform(config.Default, nil),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
@@ -633,6 +676,7 @@ func NewResolver(config Config) (rs Resolvers) {
 	}
 
 	r := &Resolver{
+		run:         config.Run,
 		ipv6:        config.IPv6,
 		main:        cacheTransform(config.Main),
 		cache:       config.newCache(),
@@ -644,6 +688,7 @@ func NewResolver(config Config) (rs Resolvers) {
 
 	if len(config.ProxyServer) != 0 {
 		rs.ProxyResolver = &Resolver{
+			run:         config.Run,
 			ipv6:        config.IPv6,
 			main:        cacheTransform(config.ProxyServer),
 			cache:       config.newCache(),
@@ -654,6 +699,7 @@ func NewResolver(config Config) (rs Resolvers) {
 
 	if len(config.DirectServer) != 0 {
 		rs.DirectResolver = &Resolver{
+			run:         config.Run,
 			ipv6:        config.IPv6,
 			main:        cacheTransform(config.DirectServer),
 			cache:       config.newCache(),

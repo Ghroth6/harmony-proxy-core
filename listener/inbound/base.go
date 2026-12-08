@@ -23,6 +23,7 @@ type Base struct {
 	ports        utils.IntRanges[uint16]
 	bindMu       sync.Mutex
 	bound        []io.Closer
+	bindTunnel   C.Tunnel
 }
 
 func NewBase(options *BaseOption) (*Base, error) {
@@ -93,9 +94,10 @@ func (b *Base) ListenConfig() C.InboundListenConfig {
 }
 
 // TrackBindings observes successful socket acquisitions during one Listen call.
-// The raw sockets keep their original types for the upstream protocol handlers.
-func (b *Base) TrackBindings() func() []io.Closer {
+// TCP accepts belong to the embedded run; packet sockets keep their native type.
+func (b *Base) TrackBindings(tunnel C.Tunnel) func() []io.Closer {
 	b.bindMu.Lock()
+	b.bindTunnel = tunnel
 	b.bound = make([]io.Closer, 0)
 	b.bindMu.Unlock()
 	return func() []io.Closer {
@@ -113,7 +115,10 @@ type observedListenConfig struct {
 }
 
 func (c *observedListenConfig) Listen(ctx context.Context, network, address string) (net.Listener, error) {
-	socket, err := c.InboundListenConfig.Listen(ctx, network, address)
+	c.owner.bindMu.Lock()
+	config := inbound.ForTunnel(c.InboundListenConfig, c.owner.bindTunnel)
+	c.owner.bindMu.Unlock()
+	socket, err := config.Listen(ctx, network, address)
 	if err == nil {
 		c.record(socket)
 	}

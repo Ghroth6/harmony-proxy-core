@@ -127,15 +127,13 @@ func (p *Pool) FlushFakeIP() error {
 	return err
 }
 
-func (p *Pool) StoreState() {
+func (p *Pool) StoreState() error {
 	p.mux.Lock()
 	defer p.mux.Unlock()
 	if s, ok := p.store.(*cachefileStore); ok {
-		s.PutByHost(offsetKey, p.offset)
-		if p.cycle {
-			s.PutByHost(cycleKey, p.offset)
-		}
+		return s.cache.SaveState(offsetKey, cycleKey, p.offset, p.cycle)
 	}
+	return nil
 }
 
 func (p *Pool) restoreState() {

@@ -82,11 +82,15 @@ func (e *Engine) CancelFetch(generation, requestID uint64) bool {
 
 // The caller holds Engine.mu to prevent new admissions while the stopped
 // generation's HTTP operations release the route.
-func (requests *subscriptionRequests) stop() {
+func (requests *subscriptionRequests) cancelAll() {
 	requests.mu.Lock()
 	for _, request := range requests.active {
 		request.cancel()
 	}
 	requests.mu.Unlock()
+}
+
+func (requests *subscriptionRequests) stop() {
+	requests.cancelAll()
 	requests.work.Wait()
 }

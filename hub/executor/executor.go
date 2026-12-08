@@ -83,16 +83,21 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 
 // ApplyConfig dispatch configure to all parts without ExternalController
 func ApplyConfig(cfg *config.Config, force bool) {
-	applyConfig(cfg, force, true)
+	applyConfig(cfg, force, true, tunnel.Tunnel)
 }
 
 // ApplyConfigSuspended prepares the configuration and its enabled listeners.
 // External ingress stays suspended until the caller confirms its resources.
 func ApplyConfigSuspended(cfg *config.Config, force bool) error {
-	return applyConfig(cfg, force, false)
+	return ApplyConfigForRun(cfg, force, tunnel.Tunnel)
 }
 
-func applyConfig(cfg *config.Config, force, activate bool) error {
+// ApplyConfigForRun binds listeners and internal traffic to the same ingress owner.
+func ApplyConfigForRun(cfg *config.Config, force bool, ingress C.Tunnel) error {
+	return applyConfig(cfg, force, false, ingress)
+}
+
+func applyConfig(cfg *config.Config, force, activate bool, ingress C.Tunnel) error {
 	mux.Lock()
 	defer mux.Unlock()
 	log.SetLevel(cfg.General.LogLevel)
@@ -117,22 +122,23 @@ func applyConfig(cfg *config.Config, force, activate bool) error {
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
-	dnsCleanup := updateDNS(cfg.DNS, cfg.General.IPv6, !activate)
-	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
+	run, _ := ingress.(C.RunWork)
+	dnsCleanup := updateDNS(cfg.DNS, cfg.General.IPv6, !activate, run)
+	updateNTP(cfg.NTP, ingress) // initialize NTP after DNS because an NTP server may be a hostname.
 	var listenerCleanup error
 	if activate {
-		listener.PatchInboundListeners(cfg.Listeners, tunnel.Tunnel, true)
+		listener.PatchInboundListeners(cfg.Listeners, ingress, true)
 	} else {
-		listenerCleanup = listener.PatchBoundInboundListeners(cfg.Listeners, tunnel.Tunnel)
+		listenerCleanup = listener.PatchBoundInboundListeners(cfg.Listeners, ingress)
 	}
-	updateListeners(cfg.General, force)
-	updateTun(cfg.General) // tun should not care "force"
+	updateListeners(cfg.General, force, ingress)
+	updateTun(cfg.General, ingress) // tun should not care "force"
 	updateIPTables(cfg)
-	updateTunnels(cfg.Tunnels)
+	updateTunnels(cfg.Tunnels, ingress)
 
 	tunnel.OnInnerLoading()
 
-	initInnerTcp()
+	inner.New(ingress)
 	loadProvider(cfg.Providers)
 	updateProfile(cfg)
 	loadProvider(cfg.RuleProviders)
@@ -148,10 +154,6 @@ func applyConfig(cfg *config.Config, force, activate bool) error {
 
 	resolver.ResetConnection()
 	return errors.Join(proxyCleanup, listenerCleanup, dnsCleanup)
-}
-
-func initInnerTcp() {
-	inner.New(tunnel.Tunnel)
 }
 
 func GetGeneral() *config.General {
@@ -211,7 +213,7 @@ func GetGeneral() *config.General {
 	return general
 }
 
-func updateListeners(general *config.General, force bool) {
+func updateListeners(general *config.General, force bool, ingress C.Tunnel) {
 	if !force {
 		return
 	}
@@ -224,18 +226,18 @@ func updateListeners(general *config.General, force bool) {
 
 	bindAddress := general.BindAddress
 	listener.SetBindAddress(bindAddress)
-	listener.ReCreateHTTP(general.Port, tunnel.Tunnel)
-	listener.ReCreateSocks(general.SocksPort, tunnel.Tunnel)
-	listener.ReCreateRedir(general.RedirPort, tunnel.Tunnel)
-	listener.ReCreateTProxy(general.TProxyPort, tunnel.Tunnel)
-	listener.ReCreateMixed(general.MixedPort, tunnel.Tunnel)
-	listener.ReCreateShadowSocks(general.ShadowSocksConfig, tunnel.Tunnel)
-	listener.ReCreateVmess(general.VmessConfig, tunnel.Tunnel)
-	listener.ReCreateTuic(general.TuicServer, tunnel.Tunnel)
+	listener.ReCreateHTTP(general.Port, ingress)
+	listener.ReCreateSocks(general.SocksPort, ingress)
+	listener.ReCreateRedir(general.RedirPort, ingress)
+	listener.ReCreateTProxy(general.TProxyPort, ingress)
+	listener.ReCreateMixed(general.MixedPort, ingress)
+	listener.ReCreateShadowSocks(general.ShadowSocksConfig, ingress)
+	listener.ReCreateVmess(general.VmessConfig, ingress)
+	listener.ReCreateTuic(general.TuicServer, ingress)
 }
 
-func updateTun(general *config.General) {
-	listener.ReCreateTun(general.Tun, tunnel.Tunnel)
+func updateTun(general *config.General, ingress C.Tunnel) {
+	listener.ReCreateTun(general.Tun, ingress)
 }
 
 func updateExperimental(c *config.Experimental) {
@@ -248,13 +250,13 @@ func updateExperimental(c *config.Experimental) {
 	resolver.SetIP4PEnable(c.IP4PEnable)
 }
 
-func updateNTP(c *config.NTP) {
+func updateNTP(c *config.NTP, ingress C.Tunnel) {
 	if c.Enable {
 		ntp.ReCreateNTPService(
 			net.JoinHostPort(c.Server, strconv.Itoa(c.Port)),
 			time.Duration(c.Interval),
 			c.DialerProxy,
-			tunnel.Tunnel,
+			ingress,
 			c.WriteToSystem,
 		)
 	} else {
@@ -262,7 +264,8 @@ func updateNTP(c *config.NTP) {
 	}
 }
 
-func updateDNS(c *config.DNS, generalIPv6 bool, checked bool) error {
+func updateDNS(c *config.DNS, generalIPv6 bool, checked bool, run C.RunWork) error {
+	dns.SetSystemResolverRun(run)
 	if !c.Enable {
 		resolver.DefaultResolver = nil
 		resolver.DefaultHostMapper = nil
@@ -274,6 +277,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool, checked bool) error {
 
 	ipv6 := c.IPv6 && generalIPv6
 	r := dns.NewResolver(dns.Config{
+		Run:                  run,
 		Main:                 c.NameServer,
 		Fallback:             c.Fallback,
 		IPv6:                 ipv6,
@@ -397,8 +401,8 @@ func updateSniffer(snifferConfig *sniffer.Config) {
 	}
 }
 
-func updateTunnels(tunnels []LC.Tunnel) {
-	listener.PatchTunnel(tunnels, tunnel.Tunnel)
+func updateTunnels(tunnels []LC.Tunnel, ingress C.Tunnel) {
+	listener.PatchTunnel(tunnels, ingress)
 }
 
 func updateUpdater(cfg *config.Config) {

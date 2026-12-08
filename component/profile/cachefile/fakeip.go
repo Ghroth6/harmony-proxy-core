@@ -1,6 +1,7 @@
 package cachefile
 
 import (
+	"errors"
 	"net/netip"
 
 	"github.com/metacubex/mihomo/log"
@@ -50,6 +51,26 @@ func (c *FakeIpStore) PutByHost(host string, ip netip.Addr) {
 	if err != nil {
 		log.Warnln("[CacheFile] write cache to %s failed: %s", c.DB.Path(), err.Error())
 	}
+}
+
+// SaveState commits the allocation cursor and cycle marker together.
+func (c *FakeIpStore) SaveState(offsetKey, cycleKey string, offset netip.Addr, cycle bool) error {
+	if c.DB == nil {
+		return errors.New("fake IP cache unavailable")
+	}
+	return c.DB.Update(func(tx *bbolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists(c.bucketName)
+		if err != nil {
+			return err
+		}
+		if err := bucket.Put([]byte(offsetKey), offset.AsSlice()); err != nil {
+			return err
+		}
+		if cycle {
+			return bucket.Put([]byte(cycleKey), offset.AsSlice())
+		}
+		return bucket.Delete([]byte(cycleKey))
+	})
 }
 
 func (c *FakeIpStore) GetByIP(ip netip.Addr) (host string, exist bool) {

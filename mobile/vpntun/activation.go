@@ -95,7 +95,8 @@ func (e *Engine) applyRunProfile(plan *runProfilePlan, revision uint64, attempt 
 	e.installProxyResources(attempt.generation, plan.proxies, parsed)
 	e.nodeGraph = &runNodes{configurationID: plan.configurationID, config: parsed, storeSelected: storeSelected}
 	e.applied = true
-	if err := executor.ApplyConfigSuspended(parsed, true); err != nil {
+	attempt.applied.Store(true)
+	if err := executor.ApplyConfigForRun(parsed, true, e.flowRun); err != nil {
 		e.closeErr = errors.Join(e.closeErr, err)
 		return "VPN_RELEASE_FAILED"
 	}

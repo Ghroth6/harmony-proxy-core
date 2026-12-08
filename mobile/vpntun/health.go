@@ -233,7 +233,7 @@ func (h *nodeHealth) snapshot() []NodeHealthBatch {
 	return out
 }
 
-func (h *nodeHealth) stop() {
+func (h *nodeHealth) cancelAll() {
 	h.mu.Lock()
 	for _, entry := range h.latest {
 		if entry.cancel != nil {
@@ -241,6 +241,10 @@ func (h *nodeHealth) stop() {
 		}
 	}
 	h.mu.Unlock()
+}
+
+func (h *nodeHealth) stop() {
+	h.cancelAll()
 	h.work.Wait()
 	h.mu.Lock()
 	h.latest = nil

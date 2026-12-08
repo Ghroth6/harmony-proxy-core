@@ -1,6 +1,7 @@
 package route
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 
@@ -11,11 +12,16 @@ import (
 	"github.com/metacubex/http"
 )
 
-func storageRouter() http.Handler {
+func storageRouter(withRun func(func()) bool) http.Handler {
 	r := chi.NewRouter()
 	r.Get("/{key}", getStorage)
-	r.Put("/{key}", setStorage)
-	r.Delete("/{key}", deleteStorage)
+	put, remove := http.HandlerFunc(setStorage), http.HandlerFunc(deleteStorage)
+	if withRun != nil {
+		put = mobileMutation(withRun, put)
+		remove = mobileMutation(withRun, remove)
+	}
+	r.With(readStorage).Put("/{key}", put)
+	r.Delete("/{key}", remove)
 	return r
 }
 
@@ -30,25 +36,32 @@ func getStorage(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
-func setStorage(w http.ResponseWriter, r *http.Request) {
-	key := getEscapeParam(r, "key")
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024*1024))
-	if err != nil {
-		if _, limited := err.(*http.MaxBytesError); limited {
-			render.Status(r, http.StatusRequestEntityTooLarge)
-			render.JSON(w, r, newError("payload exceeds 1MB limit"))
+type storageBodyKey struct{}
+
+func readStorage(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024*1024))
+		if err != nil {
+			if _, limited := err.(*http.MaxBytesError); limited {
+				render.Status(r, http.StatusRequestEntityTooLarge)
+				render.JSON(w, r, newError("payload exceeds 1MB limit"))
+				return
+			}
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, newError(err.Error()))
 			return
 		}
-		render.Status(r, http.StatusBadRequest)
-		render.JSON(w, r, newError(err.Error()))
-		return
-	}
-	if !json.Valid(data) {
-		render.Status(r, http.StatusBadRequest)
-		render.JSON(w, r, ErrBadRequest)
-		return
-	}
-	cachefile.Cache().SetStorage(key, data)
+		if !json.Valid(data) {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, ErrBadRequest)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), storageBodyKey{}, data)))
+	})
+}
+
+func setStorage(w http.ResponseWriter, r *http.Request) {
+	cachefile.Cache().SetStorage(getEscapeParam(r, "key"), r.Context().Value(storageBodyKey{}).([]byte))
 	render.NoContent(w, r)
 }
 

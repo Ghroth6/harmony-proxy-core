@@ -2,9 +2,11 @@ package ntp
 
 import (
 	"context"
+	"net"
 	"sync"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/proxydialer"
 	C "github.com/metacubex/mihomo/constant"
@@ -25,6 +27,7 @@ type Service struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	syncSystemTime bool
+	done           func()
 }
 
 func ReCreateNTPService(server string, interval time.Duration, dialerProxy string, tunnel C.Tunnel, syncSystemTime bool) {
@@ -36,20 +39,56 @@ func ReCreateNTPService(server string, interval time.Duration, dialerProxy strin
 	if server == "" || interval <= 0 {
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	parent := context.Background()
+	var done func()
+	if run, ok := tunnel.(C.RunWork); ok {
+		var admitted bool
+		parent, done, admitted = run.BeginWork()
+		if !admitted {
+			return
+		}
+	}
+	ctx, cancel := context.WithCancel(parent)
 	var cDialer C.Dialer = dialer.NewDialer()
 	if dialerProxy != "" {
 		cDialer = proxydialer.NewByName(dialerProxy, tunnel)
 	}
+	var exchangeDialer proxydialer.SingDialer = proxydialer.NewSingDialer(cDialer)
+	if done != nil {
+		exchangeDialer = runDialer{exchangeDialer}
+	}
 	globalSrv = &Service{
 		server:         M.ParseSocksaddr(server),
-		dialer:         proxydialer.NewSingDialer(cDialer),
+		dialer:         exchangeDialer,
 		ticker:         time.NewTicker(interval * time.Minute),
 		ctx:            ctx,
 		cancel:         cancel,
 		syncSystemTime: syncSystemTime,
+		done:           done,
 	}
 	globalSrv.Start()
+}
+
+// The upstream exchange applies a read deadline after dialing. Tie that I/O
+// to the run as well, so stopping does not wait for the peer or its deadline.
+type runDialer struct{ proxydialer.SingDialer }
+
+func (d runDialer) DialContext(ctx context.Context, network string, address M.Socksaddr) (net.Conn, error) {
+	conn, err := d.SingDialer.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return &runConn{conn, N.SetupContextForConn(ctx, conn)}, nil
+}
+
+type runConn struct {
+	net.Conn
+	finish func(*error)
+}
+
+func (c *runConn) Close() error {
+	c.finish(nil)
+	return c.Conn.Close()
 }
 
 func (srv *Service) Start() {
@@ -67,10 +106,10 @@ func (srv *Service) update() error {
 	var err error
 	for i := 0; i < 3; i++ {
 		response, err = ntp.Exchange(srv.ctx, srv.dialer, srv.server)
+		if srv.ctx.Err() != nil {
+			return nil
+		}
 		if err != nil {
-			if srv.ctx.Err() != nil {
-				return nil
-			}
 			continue
 		}
 		offset := response.ClockOffset
@@ -96,6 +135,9 @@ func (srv *Service) update() error {
 }
 
 func (srv *Service) loopUpdate() {
+	if srv.done != nil {
+		defer srv.done()
+	}
 	defer mihomoNtp.SetOffset(0)
 	defer srv.ticker.Stop()
 	for {

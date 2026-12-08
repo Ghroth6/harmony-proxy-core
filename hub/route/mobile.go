@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,6 +28,7 @@ type MobileController struct {
 	listeners []net.Listener
 	cancel    context.CancelFunc
 	panel     *mobilePanel
+	work      mobileControllerWork
 }
 
 func BindMobileController(cfg *config.Config, home string,
@@ -40,7 +42,7 @@ func BindMobileController(cfg *config.Config, home string,
 	panel := newMobilePanel(addresses.ExternalUIURL, home)
 	c := &MobileController{cancel: cancel, panel: panel}
 	c.server = &http.Server{
-		Handler:           mobileRouter(addresses, panel, withRun, selectNode),
+		Handler:           mobileRouter(addresses, panel, &c.work, withRun, selectNode),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
@@ -155,10 +157,12 @@ func (c *MobileController) Activate() {
 	}
 }
 
-func (c *MobileController) Close() error {
+// CloseListeners seals admission before panel or handler retirement can wait.
+func (c *MobileController) CloseListeners() error {
 	if c == nil {
 		return nil
 	}
+	c.work.seal()
 	c.cancel()
 	err := c.server.Close()
 	// Serve may still be waiting to register a reserved listener.
@@ -167,11 +171,51 @@ func (c *MobileController) Close() error {
 			err = errors.Join(err, closeErr)
 		}
 	}
+	return err
+}
+
+func (c *MobileController) Close() error {
+	if c == nil {
+		return nil
+	}
+	err := c.CloseListeners()
+	c.work.wait.Wait()
 	c.panel.stop()
 	return err
 }
 
-func mobileRouter(cfg *config.Controller, panel *mobilePanel,
+// These handlers can update provider, DNS or health state outside Engine.mu.
+// Requests which use withRun have their own commit fence and must not join
+// this group: Reload may already hold Engine.mu when it closes the controller.
+type mobileControllerWork struct {
+	mu     sync.Mutex
+	closed bool
+	wait   sync.WaitGroup
+}
+
+func (a *mobileControllerWork) seal() {
+	a.mu.Lock()
+	a.closed = true
+	a.mu.Unlock()
+}
+
+func (a *mobileControllerWork) track(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			render.Status(r, http.StatusServiceUnavailable)
+			render.JSON(w, r, newError("CONTROLLER_RUN_CHANGED"))
+			return
+		}
+		a.wait.Add(1)
+		a.mu.Unlock()
+		defer a.wait.Done()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func mobileRouter(cfg *config.Controller, panel *mobilePanel, work *mobileControllerWork,
 	withRun func(func()) bool, selectNode func(string, string) string,
 ) http.Handler {
 	router := chi.NewRouter()
@@ -185,29 +229,29 @@ func mobileRouter(cfg *config.Controller, panel *mobilePanel,
 		}
 		r.Get("/", hello)
 		r.Get("/version", version)
-		r.Get("/configs", getConfigs)
-		r.Get("/rules", getRules)
+		r.With(work.track).Get("/configs", getConfigs)
+		r.With(work.track).Get("/rules", getRules)
 		r.Get("/logs", getLogs)
 		r.Get("/traffic", traffic)
 		r.Get("/memory", memory)
-		r.Get("/group", getGroups)
-		r.With(parseProxyName, findProxyByName).Get("/group/{name}", getGroup)
-		r.With(parseProxyName, findProxyByName).Get("/group/{name}/delay", mobileGroupDelay)
-		r.Get("/proxies", getProxies)
-		r.With(parseProxyName, findProxyByName).Get("/proxies/{name}", getProxy)
-		r.With(parseProxyName, findProxyByName).Get("/proxies/{name}/delay", getProxyDelay)
+		r.With(work.track).Get("/group", getGroups)
+		r.With(work.track, parseProxyName, findProxyByName).Get("/group/{name}", getGroup)
+		r.With(work.track, parseProxyName, findProxyByName).Get("/group/{name}/delay", mobileGroupDelay)
+		r.With(work.track).Get("/proxies", getProxies)
+		r.With(work.track, parseProxyName, findProxyByName).Get("/proxies/{name}", getProxy)
+		r.With(work.track, parseProxyName, findProxyByName).Get("/proxies/{name}/delay", getProxyDelay)
 		r.Put("/proxies/{name}", mobileSelect(withRun, selectNode))
-		r.With(parseProxyName, findProxyByName).Delete("/proxies/{name}", mobileMutation(withRun, mobileUnfixProxy))
-		r.Mount("/providers/proxies", proxyProviderRouter())
-		r.Mount("/providers/rules", ruleProviderRouter())
-		r.Mount("/dns", dnsRouter())
-		r.Mount("/storage", storageRouter())
+		r.With(parseProxyName).Delete("/proxies/{name}", mobileMutation(withRun, findProxyByName(http.HandlerFunc(mobileUnfixProxy)).ServeHTTP))
+		r.Mount("/providers/proxies", work.track(proxyProviderRouter()))
+		r.Mount("/providers/rules", work.track(ruleProviderRouter()))
+		r.Mount("/dns", work.track(dnsRouter()))
+		r.Mount("/storage", storageRouter(withRun))
 		r.Get("/connections", getConnections)
 		r.Delete("/connections", mobileMutation(withRun, closeAllConnections))
 		r.Delete("/connections/{id}", mobileMutation(withRun, closeConnection))
 		r.Post("/cache/fakeip/flush", mobileMutation(withRun, flushFakeIPPool))
 		r.Post("/cache/dns/flush", mobileMutation(withRun, flushDnsCache))
-		r.Post("/upgrade/ui", panel.update)
+		r.With(work.track).Post("/upgrade/ui", panel.update)
 	})
 	return router
 }
