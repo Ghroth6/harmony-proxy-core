@@ -178,9 +178,18 @@ type URLTestResult struct {
 
 // URLTestWithResult reports the same upstream operation's HTTP result. A
 // deliberately cancelled probe leaves the previous observations in place.
-func (p *Proxy) URLTestWithResult(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (result URLTestResult, err error) {
+func (p *Proxy) URLTestWithResult(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (URLTestResult, error) {
+	return p.urlTestWithResult(ctx, url, expectedStatus, true)
+}
+
+// ProbeURLTest observes the outcome without replacing the routing history for this URL.
+func (p *Proxy) ProbeURLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (URLTestResult, error) {
+	return p.urlTestWithResult(ctx, url, expectedStatus, false)
+}
+
+func (p *Proxy) urlTestWithResult(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16], recordHistory bool) (result URLTestResult, err error) {
 	defer func() {
-		if errors.Is(ctx.Err(), context.Canceled) {
+		if !recordHistory || errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
 		alive := err == nil

@@ -76,12 +76,24 @@ func (bp *baseProvider) HealthCheck() {
 }
 
 func (bp *baseProvider) HealthTargets() []HealthTarget {
-	return bp.healthCheck.targets()
+	return bp.healthCheck.targets(false)
+}
+
+func (bp *baseProvider) AllHealthTargets() []HealthTarget {
+	return bp.healthCheck.targets(true)
 }
 
 // CheckHealth performs the provider's actual HTTP health plan and returns
 // per-target results. Provider retirement cancels an outstanding check.
 func (bp *baseProvider) CheckHealth(ctx context.Context) []HealthTargetResult {
+	return bp.checkHealth(ctx, false)
+}
+
+func (bp *baseProvider) CheckAllHealth(ctx context.Context) []HealthTargetResult {
+	return bp.checkHealth(ctx, true)
+}
+
+func (bp *baseProvider) checkHealth(ctx context.Context, all bool) []HealthTargetResult {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if bp.healthCheck.ctx.Err() != nil {
@@ -89,7 +101,7 @@ func (bp *baseProvider) CheckHealth(ctx context.Context) []HealthTargetResult {
 	}
 	stop := context.AfterFunc(bp.healthCheck.ctx, cancel)
 	defer stop()
-	return bp.healthCheck.run(ctx, true)
+	return bp.healthCheck.run(ctx, true, all)
 }
 
 func (bp *baseProvider) Type() P.ProviderType {

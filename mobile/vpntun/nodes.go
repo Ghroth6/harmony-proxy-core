@@ -270,6 +270,10 @@ func (e *Engine) Nodes(request NodeRequest) NodeReply {
 			out.Code = e.health.start(healthKey{request.CheckScope, request.Group}, sources)
 		}
 	case "health-cancel":
+		if request.CheckScope == "all" && (request.Group != "" || request.Member != "" || request.Revision != "" || request.CheckID == 0) {
+			out.Code = "NODES_ARGUMENTS"
+			break
+		}
 		out.Code = e.health.cancel(healthKey{request.CheckScope, request.Group}, request.CheckID)
 	default:
 		out.Code = "NODES_ARGUMENTS"

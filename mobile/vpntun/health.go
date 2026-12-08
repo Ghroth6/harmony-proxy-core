@@ -30,6 +30,8 @@ type healthSource interface {
 	Name() string
 	HealthTargets() []provider.HealthTarget
 	CheckHealth(context.Context) []provider.HealthTargetResult
+	AllHealthTargets() []provider.HealthTarget
+	CheckAllHealth(context.Context) []provider.HealthTargetResult
 }
 
 type healthKey struct{ scope, name string }
@@ -49,6 +51,10 @@ type nodeHealth struct {
 }
 
 func healthTargets(sources []P.ProxyProvider) []NodeHealthTarget {
+	return healthTargetsFor(sources, false)
+}
+
+func healthTargetsFor(sources []P.ProxyProvider, all bool) []NodeHealthTarget {
 	out := []NodeHealthTarget{}
 	seen := make(map[string]bool)
 	for _, item := range sources {
@@ -57,7 +63,11 @@ func healthTargets(sources []P.ProxyProvider) []NodeHealthTarget {
 		}
 		seen[item.Name()] = true
 		if source, ok := item.(healthSource); ok {
-			for _, target := range source.HealthTargets() {
+			targets := source.HealthTargets
+			if all {
+				targets = source.AllHealthTargets
+			}
+			for _, target := range targets() {
 				out = append(out, NodeHealthTarget{HealthTarget: target, Provider: source.Name(),
 					Members: []provider.HealthMemberResult{}})
 			}
@@ -69,6 +79,20 @@ func healthTargets(sources []P.ProxyProvider) []NodeHealthTarget {
 func (e *Engine) nodeHealthSources(req NodeRequest) ([]P.ProxyProvider, string) {
 	graph := e.nodeGraph
 	switch req.CheckScope {
+	case "all":
+		if req.Group != "" || req.Member != "" || req.Revision != "" {
+			return nil, "NODES_ARGUMENTS"
+		}
+		names := make([]string, 0, len(graph.config.Providers))
+		for name := range graph.config.Providers {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		sources := make([]P.ProxyProvider, 0, len(names))
+		for _, name := range names {
+			sources = append(sources, graph.config.Providers[name])
+		}
+		return sources, ""
 	case "group":
 		group := graph.config.Proxies[req.Group]
 		if group == nil || !visibleGroup(group) {
@@ -100,8 +124,12 @@ func (h *nodeHealth) start(key healthKey, sources []P.ProxyProvider) string {
 		}
 	}
 	sources = unique
-	targets := healthTargets(sources)
+	all := key.scope == "all"
+	targets := healthTargetsFor(sources, all)
 	if len(targets) == 0 {
+		if all {
+			return "NODES_NO_HEALTH_TARGET"
+		}
 		return "NODES_CHECK_UNAVAILABLE"
 	}
 	h.mu.Lock()
@@ -135,20 +163,28 @@ func (h *nodeHealth) measure(ctx context.Context, key healthKey, batch NodeHealt
 			checks.Add(1)
 			go func() {
 				defer checks.Done()
-				results[index] = source.CheckHealth(ctx)
+				if key.scope == "all" {
+					results[index] = source.CheckAllHealth(ctx)
+				} else {
+					results[index] = source.CheckHealth(ctx)
+				}
 			}()
 		}
 	}
 	checks.Wait()
+	type measurementKey struct {
+		provider string
+		target   provider.HealthTarget
+	}
+	measurements := make(map[measurementKey][]provider.HealthMemberResult)
+	for index, result := range results {
+		for _, measured := range result {
+			measurements[measurementKey{sources[index].Name(), measured.HealthTarget}] = measured.Members
+		}
+	}
 	for i, target := range batch.Targets {
-		for index, source := range sources {
-			if source.Name() == target.Provider {
-				for _, measured := range results[index] {
-					if measured.URL == target.URL {
-						batch.Targets[i].Members = measured.Members
-					}
-				}
-			}
+		if members, measured := measurements[measurementKey{target.Provider, target.HealthTarget}]; measured {
+			batch.Targets[i].Members = members
 		}
 	}
 	h.mu.Lock()
@@ -157,8 +193,13 @@ func (h *nodeHealth) measure(ctx context.Context, key healthKey, batch NodeHealt
 	if ctx.Err() != nil {
 		batch.State = "cancelled"
 	}
-	active := h.latest[key]
-	active.cancel()
+	active, exists := h.latest[key]
+	if !exists || active.batch.ID != batch.ID {
+		return
+	}
+	if active.cancel != nil {
+		active.cancel()
+	}
 	h.latest[key] = healthWork{batch: batch}
 }
 
@@ -171,6 +212,12 @@ func (h *nodeHealth) cancel(key healthKey, id uint64) string {
 	}
 	if active.cancel != nil {
 		active.cancel()
+		if key.scope == "all" {
+			// The caller can start a new batch while the old HTTP work retires.
+			active.batch.State = "cancelled"
+			active.cancel = nil
+			h.latest[key] = active
+		}
 	}
 	return ""
 }
