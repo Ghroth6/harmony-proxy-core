@@ -38,7 +38,7 @@ func (h *heldDNSHandler) ServeMsg(ctx context.Context, _ *D.Msg) (*D.Msg, error)
 	return nil, ctx.Err()
 }
 
-func reserveDNSPorts(t *testing.T) (net.Listener, net.PacketConn) {
+func ReserveTestDNSPorts(t *testing.T) (net.Listener, net.PacketConn) {
 	t.Helper()
 	var tcp net.Listener
 	var udp net.PacketConn
@@ -64,7 +64,7 @@ func reserveDNSPorts(t *testing.T) (net.Listener, net.PacketConn) {
 }
 
 func TestMobileDNSReleasesBothPortsBeforeSlowHandlerRetires(t *testing.T) {
-	tcp, udp := reserveDNSPorts(t)
+	tcp, udp := ReserveTestDNSPorts(t)
 	defer tcp.Close()
 	defer udp.Close()
 	addr := tcp.Addr().String()

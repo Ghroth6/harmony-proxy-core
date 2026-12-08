@@ -3,7 +3,6 @@ package dns_test
 import (
 	"context"
 	"fmt"
-	"net"
 	"testing"
 	"time"
 
@@ -25,16 +24,9 @@ func (fixedDNSReply) ServeMsg(_ context.Context, request *dns.Msg) (*dns.Msg, er
 }
 
 func TestStandaloneDNSKeepsAvailableTransportAfterOtherBindFails(t *testing.T) {
-	tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	tcp, reservation := servers.ReserveTestDNSPorts(t)
 	defer tcp.Close()
 	address := tcp.Addr().String()
-	reservation, err := net.ListenPacket("udp4", address)
-	if err != nil {
-		t.Fatal(err)
-	}
 	_ = reservation.Close()
 	servers.ReCreateServer(address, inbound.NewListenConfig(), fixedDNSReply{})
 	defer servers.ReCreateServer("", nil, nil)

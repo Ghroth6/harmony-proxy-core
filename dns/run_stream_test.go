@@ -29,7 +29,7 @@ func waitStreamClosure(t *testing.T, closed <-chan error) {
 }
 
 func TestTruncatedDNSRunClosesRetryStream(t *testing.T) {
-	tcp, udp := reserveDNSPorts(t)
+	tcp, udp := ReserveTestDNSPorts(t)
 	defer tcp.Close()
 	defer udp.Close()
 	addr := tcp.Addr().String()
